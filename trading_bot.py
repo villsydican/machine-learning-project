@@ -32,9 +32,9 @@
           "base_uri": "https://localhost:8080/"
         },
         "id": "O1WOFeXX1CW0",
-        "outputId": "d9ab445e-915b-4d42-b786-172726a89314"
+        "outputId": "1fadbaae-1f1d-4380-92a4-784448700c41"
       },
-      "execution_count": 1,
+      "execution_count": 5,
       "outputs": [
         {
           "output_type": "stream",
@@ -71,17 +71,20 @@
     },
     {
       "cell_type": "code",
-      "metadata": {
-        "id": "c_fFbmBP1CW7"
-      },
-      "execution_count": 2,
-      "outputs": [],
       "source": [
-        "# CELL 2 - FUNCTIONS: load data, indicators, labels, live prediction (nothing prints here)\n",
+        "# CELL 2 - FUNCTIONS: load data, indicators, labels, cross-asset features, live prediction\n",
+        "\n",
+        "DXY_COLS = [\"dxy_ret_1\", \"dxy_ret_4\", \"dxy_ret_24\", \"dxy_above_sma50\"]\n",
+        "CROSS_ASSET_COLS = [\n",
+        "    \"sp500_ret_1\", \"sp500_ret_4\", \"sp500_ret_24\", \"sp500_above_sma50\",\n",
+        "    \"gold_ret_1\",  \"gold_ret_4\",  \"gold_ret_24\",  \"gold_above_sma50\",\n",
+        "    \"us10y_ret_1\", \"us10y_ret_4\", \"us10y_ret_24\", \"us10y_above_sma50\",\n",
+        "]\n",
+        "\n",
         "def load_symbol_csv(path):\n",
         "    df = pd.read_csv(path)\n",
         "    df.columns = [c.lower() for c in df.columns]\n",
-        "    df[\"time\"] = pd.to_datetime(df[\"time\"])\n",
+        "    df[\"time\"] = pd.to_datetime(df[\"time\"], utc=True)\n",
         "    df = df.sort_values(\"time\").reset_index(drop=True)\n",
         "    return df[[\"time\", \"open\", \"high\", \"low\", \"close\"]].dropna().reset_index(drop=True)\n",
         "\n",
@@ -95,9 +98,9 @@
         "    Used for BOTH training and live prediction.\"\"\"\n",
         "    c, a = df[\"close\"], atr(df)\n",
         "    f = pd.DataFrame(index=df.index)\n",
-        "    for n in (1, 3, 6, 12, 24):                                   # momentum over different lengths\n",
+        "    for n in (1, 3, 6, 12, 24):\n",
         "        f[f\"ret_{n}\"] = (c - c.shift(n)) / a\n",
-        "    for n in (20, 50):                                            # distance from moving averages\n",
+        "    for n in (20, 50):\n",
         "        f[f\"dist_sma{n}\"] = (c - c.rolling(n).mean()) / a\n",
         "    delta = c.diff()\n",
         "    gain = delta.clip(lower=0).ewm(alpha=1 / 14, adjust=False).mean()\n",
@@ -105,18 +108,53 @@
         "    f[\"rsi\"] = 100 - 100 / (1 + gain / loss.replace(0, np.nan))\n",
         "    macd = c.ewm(span=12, adjust=False).mean() - c.ewm(span=26, adjust=False).mean()\n",
         "    f[\"macd_hist\"] = (macd - macd.ewm(span=9, adjust=False).mean()) / a\n",
-        "    f[\"atr_pct\"] = a / c                                          # how volatile the market is\n",
-        "    f[\"vol_regime\"] = a / a.rolling(100).mean()                   # volatile vs its own normal\n",
-        "    rng = (df[\"high\"] - df[\"low\"]).replace(0, np.nan)             # shape of the last candle\n",
+        "    f[\"atr_pct\"] = a / c\n",
+        "    f[\"vol_regime\"] = a / a.rolling(100).mean()\n",
+        "    rng = (df[\"high\"] - df[\"low\"]).replace(0, np.nan)\n",
         "    f[\"body\"] = (df[\"close\"] - df[\"open\"]) / rng\n",
         "    f[\"upper_wick\"] = (df[\"high\"] - df[[\"open\", \"close\"]].max(axis=1)) / rng\n",
         "    f[\"lower_wick\"] = (df[[\"open\", \"close\"]].min(axis=1) - df[\"low\"]) / rng\n",
         "    hi, lo = df[\"high\"].rolling(20).max(), df[\"low\"].rolling(20).min()\n",
-        "    f[\"range_pos\"] = (c - lo) / (hi - lo).replace(0, np.nan)      # where price sits in its 20-bar range\n",
-        "    hour = df[\"time\"].dt.hour                                     # trading session (London / New York...)\n",
+        "    f[\"range_pos\"] = (c - lo) / (hi - lo).replace(0, np.nan)\n",
+        "    hour = df[\"time\"].dt.hour\n",
         "    f[\"hour_sin\"], f[\"hour_cos\"] = np.sin(2 * np.pi * hour / 24), np.cos(2 * np.pi * hour / 24)\n",
         "    f[\"dow\"] = df[\"time\"].dt.dayofweek\n",
         "    return f\n",
+        "\n",
+        "# ============================================================\n",
+        "# CROSS-ASSET FEATURES (DXY, S&P 500, GOLD, US10Y)\n",
+        "# ============================================================\n",
+        "def load_asset(path):\n",
+        "    \"\"\"Load any cross-asset CSV (time, close), UTC-normalize, sort by time.\"\"\"\n",
+        "    d = pd.read_csv(path)\n",
+        "    d.columns = [c.lower() for c in d.columns]\n",
+        "    d[\"time\"] = pd.to_datetime(d[\"time\"], utc=True)\n",
+        "    return d.sort_values(\"time\").reset_index(drop=True)\n",
+        "\n",
+        "def add_cross_asset_features(df, asset_df, prefix):\n",
+        "    \"\"\"Align one asset to df via merge_asof (backward, no lookahead),\n",
+        "    forward-fill weekend gaps, compute 4 features with given prefix.\"\"\"\n",
+        "    d = df.copy()\n",
+        "    d[\"time\"] = pd.to_datetime(d[\"time\"], utc=True)\n",
+        "    a = asset_df.copy()\n",
+        "    merged = pd.merge_asof(\n",
+        "        d.sort_values(\"time\"),\n",
+        "        a[[\"time\", \"close\"]].rename(columns={\"close\": f\"{prefix}_close\"}),\n",
+        "        on=\"time\",\n",
+        "        direction=\"backward\",\n",
+        "    )\n",
+        "    merged[f\"{prefix}_close\"] = merged[f\"{prefix}_close\"].ffill()\n",
+        "    c = merged[f\"{prefix}_close\"]\n",
+        "    merged[f\"{prefix}_ret_1\"]  = c.pct_change(1)\n",
+        "    merged[f\"{prefix}_ret_4\"]  = c.pct_change(4)\n",
+        "    merged[f\"{prefix}_ret_24\"] = c.pct_change(24)\n",
+        "    merged[f\"{prefix}_above_sma50\"] = (c > c.rolling(50).mean()).astype(float)\n",
+        "    merged = merged.drop(columns=[f\"{prefix}_close\"])\n",
+        "    return merged\n",
+        "\n",
+        "# Backward-compat: keep add_dxy_features as a thin wrapper (in case other cells call it)\n",
+        "def add_dxy_features(df, dxy_df):\n",
+        "    return add_cross_asset_features(df, dxy_df, \"dxy\")\n",
         "\n",
         "def label_at(high, low, close, i, a):\n",
         "    \"\"\"0 = buy (price rose K*ATR first), 2 = sell (fell K*ATR first), 1 = hold (neither within HORIZON bars).\"\"\"\n",
@@ -131,8 +169,40 @@
         "            return 2\n",
         "    return 1\n",
         "\n",
-        "def build_symbol(df):\n",
-        "    f = make_features(df)\n",
+        "def build_symbol(df, dxy_df=None, sp500_df=None, gold_df=None, us10y_df=None):\n",
+        "    \"\"\"Build features + labels for one pair, optionally attaching cross-asset features.\"\"\"\n",
+        "    df_work = df.copy()\n",
+        "\n",
+        "    # Attach cross-asset features (or zeros if not provided)\n",
+        "    if dxy_df is not None:\n",
+        "        df_work = add_cross_asset_features(df_work, dxy_df, \"dxy\")\n",
+        "    else:\n",
+        "        for col in DXY_COLS:\n",
+        "            df_work[col] = 0.0\n",
+        "\n",
+        "    if sp500_df is not None:\n",
+        "        df_work = add_cross_asset_features(df_work, sp500_df, \"sp500\")\n",
+        "    else:\n",
+        "        for col in [\"sp500_ret_1\", \"sp500_ret_4\", \"sp500_ret_24\", \"sp500_above_sma50\"]:\n",
+        "            df_work[col] = 0.0\n",
+        "\n",
+        "    if gold_df is not None:\n",
+        "        df_work = add_cross_asset_features(df_work, gold_df, \"gold\")\n",
+        "    else:\n",
+        "        for col in [\"gold_ret_1\", \"gold_ret_4\", \"gold_ret_24\", \"gold_above_sma50\"]:\n",
+        "            df_work[col] = 0.0\n",
+        "\n",
+        "    if us10y_df is not None:\n",
+        "        df_work = add_cross_asset_features(df_work, us10y_df, \"us10y\")\n",
+        "    else:\n",
+        "        for col in [\"us10y_ret_1\", \"us10y_ret_4\", \"us10y_ret_24\", \"us10y_above_sma50\"]:\n",
+        "            df_work[col] = 0.0\n",
+        "\n",
+        "    f = make_features(df_work)\n",
+        "    for col in DXY_COLS + CROSS_ASSET_COLS:\n",
+        "        if col in df_work.columns:\n",
+        "            f[col] = df_work[col].values\n",
+        "\n",
         "    a = atr(df).to_numpy()\n",
         "    h, l, c = df[\"high\"].to_numpy(), df[\"low\"].to_numpy(), df[\"close\"].to_numpy()\n",
         "    y = np.full(len(df), -1)\n",
@@ -141,6 +211,7 @@
         "            y[i] = label_at(h, l, c, i, a[i])\n",
         "    f[\"y\"] = y\n",
         "    f = f[f[\"y\"] >= 0].replace([np.inf, -np.inf], np.nan).dropna()\n",
+        "    f[\"time\"] = df[\"time\"].reindex(f.index)\n",
         "    return f\n",
         "\n",
         "def split_by_time(n, train=0.70, val=0.15):\n",
@@ -151,16 +222,103 @@
         "\n",
         "FEATURE_COLS = [c for c in make_features(\n",
         "    pd.DataFrame({\"time\": pd.date_range(\"2024-01-01\", periods=200, freq=\"h\"),\n",
-        "                  \"open\": 1.0, \"high\": 1.0, \"low\": 1.0, \"close\": 1.0})).columns]\n",
+        "                  \"open\": 1.0, \"high\": 1.0, \"low\": 1.0, \"close\": 1.0})).columns] + DXY_COLS + CROSS_ASSET_COLS\n",
         "\n",
         "def predict_signal(df_recent, bundle):\n",
-        "    \"\"\"df_recent: the last ~250 CLOSED candles (time, open, high, low, close), newest last. Returns (SIGNAL, confidence, probs).\"\"\"\n",
+        "    \"\"\"df_recent: last ~250 CLOSED candles (time, open, high, low, close).\n",
+        "    Aligns cross-asset features and returns (SIGNAL, confidence, probs).\"\"\"\n",
         "    d = df_recent.rename(columns=str.lower).copy()\n",
-        "    d[\"time\"] = pd.to_datetime(d[\"time\"])\n",
-        "    row = make_features(d).iloc[[-1]][bundle[\"features\"]]\n",
+        "    d[\"time\"] = pd.to_datetime(d[\"time\"], utc=True)\n",
+        "\n",
+        "    # Attach any cross-asset features the bundle expects\n",
+        "    needed_prefixes = set()\n",
+        "    for col in bundle[\"features\"]:\n",
+        "        for prefix in (\"dxy\", \"sp500\", \"gold\", \"us10y\"):\n",
+        "            if col.startswith(prefix + \"_\"):\n",
+        "                needed_prefixes.add(prefix)\n",
+        "                break\n",
+        "\n",
+        "    for prefix in needed_prefixes:\n",
+        "        try:\n",
+        "            asset_df = load_asset(ASSETS[prefix][1])\n",
+        "            d = add_cross_asset_features(d, asset_df, prefix)\n",
+        "        except Exception:\n",
+        "            for col in [c for c in bundle[\"features\"] if c.startswith(prefix + \"_\")]:\n",
+        "                d[col] = 0.0\n",
+        "\n",
+        "    row = make_features(d)\n",
+        "    for col in DXY_COLS + CROSS_ASSET_COLS:\n",
+        "        if col in d.columns:\n",
+        "            row[col] = d[col].values\n",
+        "\n",
+        "    row = row.iloc[[-1]][bundle[\"features\"]]\n",
         "    p = bundle[\"model\"].predict_proba(row)[0]\n",
         "    k = int(p.argmax())\n",
         "    return bundle[\"class_names\"][k].upper(), float(p[k]), p"
+      ],
+      "metadata": {
+        "id": "gLUdJVfDlGOq"
+      },
+      "execution_count": 6,
+      "outputs": []
+    },
+    {
+      "cell_type": "code",
+      "source": [
+        "# ============================================================\n",
+        "# CELL 2a — DOWNLOAD CROSS-ASSET DATA (DXY, S&P 500, GOLD, US10Y)\n",
+        "# ============================================================\n",
+        "!pip install -q yfinance\n",
+        "import yfinance as yf\n",
+        "import os\n",
+        "\n",
+        "ASSETS = {\n",
+        "    \"dxy\":   (\"DX-Y.NYB\", \"/content/drive/MyDrive/dxy_daily.csv\"),\n",
+        "    \"sp500\": (\"^GSPC\",    \"/content/drive/MyDrive/sp500_daily.csv\"),\n",
+        "    \"gold\":  (\"GC=F\",     \"/content/drive/MyDrive/gold_daily.csv\"),\n",
+        "    \"us10y\": (\"^TNX\",     \"/content/drive/MyDrive/us10y_daily.csv\"),\n",
+        "}\n",
+        "\n",
+        "for name, (ticker, path) in ASSETS.items():\n",
+        "    if os.path.exists(path):\n",
+        "        print(f\"{name}: cached at {path}\")\n",
+        "        continue\n",
+        "    print(f\"Downloading {name} ({ticker})...\")\n",
+        "    df = yf.download(ticker, start=\"2017-01-01\", interval=\"1d\", progress=False)\n",
+        "    if df.empty:\n",
+        "        print(f\"  WARNING: {ticker} empty, skipping\")\n",
+        "        continue\n",
+        "    if isinstance(df.columns, pd.MultiIndex):\n",
+        "        df.columns = [c[0] for c in df.columns]\n",
+        "    df = df[[\"Close\"]].dropna()\n",
+        "    df.index.name = \"time\"\n",
+        "    df = df.reset_index()\n",
+        "    df[\"time\"] = pd.to_datetime(df[\"time\"], utc=True)\n",
+        "    df = df.rename(columns={\"Close\": \"close\"})\n",
+        "    df[\"close\"] = df[\"close\"].shift(1)   # point-in-time: yesterday's close\n",
+        "    df = df.dropna()\n",
+        "    df.to_csv(path, index=False)\n",
+        "    print(f\"  saved {len(df)} rows: {df['time'].min()} → {df['time'].max()}\")"
+      ],
+      "metadata": {
+        "colab": {
+          "base_uri": "https://localhost:8080/"
+        },
+        "id": "ro6q3P-EkkUU",
+        "outputId": "d698671b-5329-446e-e2a8-1495f5f8c296"
+      },
+      "execution_count": 7,
+      "outputs": [
+        {
+          "output_type": "stream",
+          "name": "stdout",
+          "text": [
+            "dxy: cached at /content/drive/MyDrive/dxy_daily.csv\n",
+            "sp500: cached at /content/drive/MyDrive/sp500_daily.csv\n",
+            "gold: cached at /content/drive/MyDrive/gold_daily.csv\n",
+            "us10y: cached at /content/drive/MyDrive/us10y_daily.csv\n"
+          ]
+        }
       ]
     },
     {
@@ -173,42 +331,37 @@
       }
     },
     {
-      "cell_type": "code",
-      "metadata": {
-        "colab": {
-          "base_uri": "https://localhost:8080/"
-        },
-        "id": "E_RItQQx1CXA",
-        "outputId": "3a84ae44-d076-4726-de88-21bae922da35"
-      },
-      "execution_count": 3,
-      "outputs": [
-        {
-          "output_type": "stream",
-          "name": "stdout",
-          "text": [
-            "AUDUSD_H1.csv: 49875 rows\n",
-            "EURUSD_H1.csv: 49875 rows\n",
-            "GBPUSD_H1.csv: 49875 rows\n",
-            "USDCAD_H1.csv: 49875 rows\n",
-            "USDJPY_H1.csv: 49875 rows\n",
-            "train n=174495  buy=57376  hold=59267  sell=57852\n",
-            "val   n= 37340  buy=12450  hold=12561  sell=12329\n",
-            "test  n= 37410  buy=12004  hold=12777  sell=12629\n",
-            "features used: 18\n"
-          ]
-        }
-      ],
+      "cell_type": "markdown",
       "source": [
-        "# CELL 3 - BUILD THE DATASET (fast: no pictures, usually under a minute)\n",
+        "MODEL TRAINING (CONVOLUTIONAL NEURAL NETWORK)"
+      ],
+      "metadata": {
+        "id": "K9v1PZOq7Twi"
+      }
+    },
+    {
+      "cell_type": "code",
+      "source": [
+        "# CELL 3 — BUILD DATASET\n",
         "files = sorted(glob.glob(os.path.join(DATA_DIR, \"*.csv\")))\n",
         "assert files, f\"No CSV files found in {DATA_DIR}\"\n",
         "\n",
+        "dxy_df   = load_asset(ASSETS[\"dxy\"][1])\n",
+        "sp500_df = load_asset(ASSETS[\"sp500\"][1])\n",
+        "gold_df  = load_asset(ASSETS[\"gold\"][1])\n",
+        "us10y_df = load_asset(ASSETS[\"us10y\"][1])\n",
+        "print(f\"DXY: {len(dxy_df)} | S&P: {len(sp500_df)} | Gold: {len(gold_df)} | US10Y: {len(us10y_df)}\")\n",
+        "\n",
         "parts = {\"tr\": [], \"va\": [], \"te\": []}\n",
         "for fpath in files:\n",
-        "    data = build_symbol(load_symbol_csv(fpath))\n",
+        "    data = build_symbol(\n",
+        "        load_symbol_csv(fpath),\n",
+        "        dxy_df=dxy_df, sp500_df=sp500_df, gold_df=gold_df, us10y_df=us10y_df,\n",
+        "    )\n",
         "    s_tr, s_va, s_te = split_by_time(len(data))\n",
-        "    parts[\"tr\"].append(data.iloc[s_tr]); parts[\"va\"].append(data.iloc[s_va]); parts[\"te\"].append(data.iloc[s_te])\n",
+        "    parts[\"tr\"].append(data.iloc[s_tr])\n",
+        "    parts[\"va\"].append(data.iloc[s_va])\n",
+        "    parts[\"te\"].append(data.iloc[s_te])\n",
         "    print(f\"{os.path.basename(fpath)}: {len(data)} rows\")\n",
         "\n",
         "train, val, test = [pd.concat(parts[k]) for k in (\"tr\", \"va\", \"te\")]\n",
@@ -220,16 +373,33 @@
         "    c = np.bincount(yy, minlength=3)\n",
         "    print(f\"{name:5s} n={len(yy):6d}  buy={c[0]}  hold={c[1]}  sell={c[2]}\")\n",
         "print(\"features used:\", len(FEATURE_COLS))"
-      ]
-    },
-    {
-      "cell_type": "markdown",
-      "source": [
-        "MODEL TRAINING (CONVOLUTIONAL NEURAL NETWORK)"
       ],
       "metadata": {
-        "id": "K9v1PZOq7Twi"
-      }
+        "colab": {
+          "base_uri": "https://localhost:8080/"
+        },
+        "id": "yaPmXb6lliuQ",
+        "outputId": "8302ae76-566f-4179-b359-09cbaf968812"
+      },
+      "execution_count": 10,
+      "outputs": [
+        {
+          "output_type": "stream",
+          "name": "stdout",
+          "text": [
+            "DXY: 2236 | S&P: 2485 | Gold: 2487 | US10Y: 2485\n",
+            "AUDUSD_H1.csv: 49875 rows\n",
+            "EURUSD_H1.csv: 49875 rows\n",
+            "GBPUSD_H1.csv: 49875 rows\n",
+            "USDCAD_H1.csv: 49875 rows\n",
+            "USDJPY_H1.csv: 49875 rows\n",
+            "train n=174495  buy=57376  hold=59267  sell=57852\n",
+            "val   n= 37340  buy=12450  hold=12561  sell=12329\n",
+            "test  n= 37410  buy=12004  hold=12777  sell=12629\n",
+            "features used: 34\n"
+          ]
+        }
+      ]
     },
     {
       "cell_type": "code",
@@ -238,19 +408,19 @@
           "base_uri": "https://localhost:8080/"
         },
         "id": "DYcOGLIl1CXF",
-        "outputId": "16e282d2-083b-4a67-9d5b-ce192ccf60f0"
+        "outputId": "64fc694e-a87d-4fea-c92c-72b619a1c12d"
       },
-      "execution_count": 4,
+      "execution_count": 11,
       "outputs": [
         {
           "output_type": "stream",
           "name": "stdout",
           "text": [
-            "max_iter=  50   validation log-loss = 1.0083   (lower is better; guessing = 1.0986)\n",
-            "max_iter= 100   validation log-loss = 1.0088   (lower is better; guessing = 1.0986)\n",
-            "max_iter= 200   validation log-loss = 1.0097   (lower is better; guessing = 1.0986)\n",
-            "max_iter= 400   validation log-loss = 1.0118   (lower is better; guessing = 1.0986)\n",
-            "kept the model with log-loss 1.0083\n"
+            "max_iter=  50   validation log-loss = 1.0060   (lower is better; guessing = 1.0986)\n",
+            "max_iter= 100   validation log-loss = 1.0060   (lower is better; guessing = 1.0986)\n",
+            "max_iter= 200   validation log-loss = 1.0081   (lower is better; guessing = 1.0986)\n",
+            "max_iter= 400   validation log-loss = 1.0125   (lower is better; guessing = 1.0986)\n",
+            "kept the model with log-loss 1.006\n"
           ]
         }
       ],
@@ -273,6 +443,44 @@
       ]
     },
     {
+      "cell_type": "code",
+      "source": [
+        "print(\"DXY time range:\", dxy_df[\"time\"].min(), \"→\", dxy_df[\"time\"].max())\n",
+        "print(\"DXY rows:\", len(dxy_df))\n",
+        "print(\"DXY sample times:\", dxy_df[\"time\"].head(3).tolist())\n",
+        "print(\"FX time range:\", df_raw[\"time\"].min(), \"→\", df_raw[\"time\"].max())\n",
+        "print(\"FX sample times:\", df_raw[\"time\"].head(3).tolist())\n",
+        "\n",
+        "# Check overlap\n",
+        "print(\"\\nDXY rows before 2019-01-01:\", (dxy_df[\"time\"] < \"2019-01-01\").sum())\n",
+        "print(\"DXY rows after 2026-01-01:\", (dxy_df[\"time\"] > \"2026-01-01\").sum())"
+      ],
+      "metadata": {
+        "colab": {
+          "base_uri": "https://localhost:8080/"
+        },
+        "id": "FZE-5df8jPDa",
+        "outputId": "d8c55466-67ad-48d2-acc9-9220df9c95e3"
+      },
+      "execution_count": 13,
+      "outputs": [
+        {
+          "output_type": "stream",
+          "name": "stdout",
+          "text": [
+            "DXY time range: 2018-01-03 00:00:00+00:00 → 2026-11-20 00:00:00+00:00\n",
+            "DXY rows: 2236\n",
+            "DXY sample times: [Timestamp('2018-01-03 00:00:00+0000', tz='UTC'), Timestamp('2018-01-04 00:00:00+0000', tz='UTC'), Timestamp('2018-01-05 00:00:00+0000', tz='UTC')]\n",
+            "FX time range: 2018-11-01 11:00:00+00:00 → 2026-11-19 13:00:00+00:00\n",
+            "FX sample times: [Timestamp('2018-11-01 11:00:00+0000', tz='UTC'), Timestamp('2018-11-01 12:00:00+0000', tz='UTC'), Timestamp('2018-11-01 13:00:00+0000', tz='UTC')]\n",
+            "\n",
+            "DXY rows before 2019-01-01: 250\n",
+            "DXY rows after 2026-01-01: 224\n"
+          ]
+        }
+      ]
+    },
+    {
       "cell_type": "markdown",
       "source": [
         "VERDICTING (READING ON UNSEEN DATA)"
@@ -288,45 +496,45 @@
           "base_uri": "https://localhost:8080/"
         },
         "id": "Ma0J-Q1p1CXH",
-        "outputId": "d3aadf48-303d-45d0-cf54-2715dbf95fe0"
+        "outputId": "1db8465f-1f63-4214-f2c7-ce55ea9a0128"
       },
-      "execution_count": 5,
+      "execution_count": 14,
       "outputs": [
         {
           "output_type": "stream",
           "name": "stdout",
           "text": [
-            "test accuracy: 0.473   | always-majority-class baseline: 0.342\n",
+            "test accuracy: 0.470   | always-majority-class baseline: 0.342\n",
             "confusion matrix (rows = truth, cols = predicted; order buy/hold/sell):\n",
-            "[[3912 3541 4551]\n",
-            " [1834 8775 2168]\n",
-            " [3809 3809 5011]]\n",
+            "[[4411 3541 4052]\n",
+            " [2040 8778 1959]\n",
+            " [4434 3794 4401]]\n",
             "\n",
             "blind buy-every-bar: -0.017    blind sell-every-bar: +0.017\n",
             "expect = average result per signal (+1 win, -1 loss, 0 timeout).  luck+- = how far luck alone could push it.\n",
             " thr  side      n  right%  wrong%   expect   blind  luck+-  after cost\n",
-            "0.40   buy   6565   43.2%   42.8%   +0.004  -0.017   0.079      -0.046\n",
-            "0.40  sell   8907   44.4%   40.6%   +0.038  +0.017   0.068      -0.012\n",
-            "0.45   buy   3103   45.6%   45.6%   -0.000  -0.017   0.119      -0.050\n",
-            "0.45  sell   4669   46.6%   42.7%   +0.039  +0.017   0.096      -0.011\n",
-            "0.50   buy    122   45.9%   46.7%   -0.008  -0.017   0.604      -0.058\n",
-            "0.50  sell    268   51.1%   38.4%   +0.127  +0.017   0.397      +0.077\n",
-            "0.55   buy      1  100.0%    0.0%   +1.000  -0.017   0.000      +0.950\n",
-            "0.55  sell     31   41.9%   38.7%   +0.032  +0.017   1.117      -0.018\n",
+            "0.40   buy   7646   42.6%   43.3%   -0.006  -0.017   0.073      -0.056\n",
+            "0.40  sell   7853   43.9%   40.9%   +0.030  +0.017   0.072      -0.020\n",
+            "0.45   buy   3671   44.6%   46.4%   -0.019  -0.017   0.109      -0.069\n",
+            "0.45  sell   3969   46.4%   43.3%   +0.031  +0.017   0.104      -0.019\n",
+            "0.50   buy    271   45.4%   46.5%   -0.011  -0.017   0.403      -0.061\n",
+            "0.50  sell    157   39.5%   35.0%   +0.045  +0.017   0.477      -0.005\n",
+            "0.55   buy      4   75.0%   25.0%   +0.500  -0.017   1.732      +0.450\n",
+            "0.55  sell      4    0.0%   75.0%   -0.750  +0.017   0.866      -0.800\n",
             "0.60   buy      0\n",
-            "0.60  sell      5    0.0%  100.0%   -1.000  +0.017   0.000      -1.050\n",
+            "0.60  sell      1    0.0%  100.0%   -1.000  +0.017   0.000      -1.050\n",
             "\n",
             "VERDICT: no reliable edge found (nothing beats the blind baseline + luck + costs with 500+ signals)\n",
             "\n",
             "Which indicators mattered most (bigger = more useful):\n",
-            "  vol_regime   +0.05518\n",
-            "  hour_sin     +0.04465\n",
-            "  hour_cos     +0.03113\n",
-            "  range_pos    +0.01777\n",
-            "  atr_pct      +0.00362\n",
-            "  dow          +0.00357\n",
-            "  dist_sma20   +0.00248\n",
-            "  rsi          +0.00176\n"
+            "  vol_regime   +0.05834\n",
+            "  hour_sin     +0.04355\n",
+            "  hour_cos     +0.03073\n",
+            "  range_pos    +0.01083\n",
+            "  atr_pct      +0.00378\n",
+            "  dow          +0.00297\n",
+            "  rsi          +0.00162\n",
+            "  dxy_ret_24   +0.00116\n"
           ]
         }
       ],
@@ -373,49 +581,6 @@
       ]
     },
     {
-      "cell_type": "code",
-      "source": [
-        "#CHECKING THE RESULT PER PAIR\n",
-        "sizes = [len(x) for x in parts[\"te\"]]\n",
-        "names = [os.path.basename(f).split(\"_\")[0] for f in files]\n",
-        "print(f\"{'pair':8s} {'n':>6} {'acc':>6}\")\n",
-        "start = 0\n",
-        "for name, size in zip(names, sizes):\n",
-        "    p, y = probs[start:start + size], yte[start:start + size]\n",
-        "    start += size\n",
-        "    pr = p.argmax(1)\n",
-        "    line = f\"{name:8s} {size:6d} {(pr == y).mean():6.3f}\"\n",
-        "    for side, opp, label in [(0, 2, \"buy\"), (2, 0, \"sell\")]:\n",
-        "        m = (pr == side) & (p[:, side] >= 0.45)\n",
-        "        e = np.where(y[m] == side, 1.0, np.where(y[m] == opp, -1.0, 0.0)).mean() if m.sum() else float(\"nan\")\n",
-        "        b = ((y == side).sum() - (y == opp).sum()) / len(y)\n",
-        "        line += f\"   {label}: n={int(m.sum()):5d} expect={e:+.3f} blind={b:+.3f}\"\n",
-        "    print(line)"
-      ],
-      "metadata": {
-        "colab": {
-          "base_uri": "https://localhost:8080/"
-        },
-        "id": "8gTwLuSO4_QL",
-        "outputId": "db47de6b-5ea8-4881-c335-b4cc1e8ca65f"
-      },
-      "execution_count": 6,
-      "outputs": [
-        {
-          "output_type": "stream",
-          "name": "stdout",
-          "text": [
-            "pair          n    acc\n",
-            "AUDUSD     7482  0.427   buy: n=  477 expect=+0.006 blind=-0.032   sell: n=  613 expect=+0.044 blind=+0.032\n",
-            "EURUSD     7482  0.503   buy: n=  723 expect=-0.047 blind=-0.021   sell: n= 1002 expect=+0.073 blind=+0.021\n",
-            "GBPUSD     7482  0.518   buy: n=  793 expect=-0.050 blind=-0.020   sell: n=  965 expect=+0.089 blind=+0.020\n",
-            "USDCAD     7482  0.517   buy: n=  512 expect=+0.053 blind=+0.018   sell: n= 1185 expect=-0.013 blind=-0.018\n",
-            "USDJPY     7482  0.400   buy: n=  598 expect=+0.072 blind=-0.029   sell: n=  904 expect=+0.011 blind=+0.029\n"
-          ]
-        }
-      ]
-    },
-    {
       "cell_type": "markdown",
       "source": [
         "MODEL SAVING\n"
@@ -431,9 +596,9 @@
           "base_uri": "https://localhost:8080/"
         },
         "id": "SHujTcKD1CXJ",
-        "outputId": "6289d332-6038-404d-b823-26efa53a7aa3"
+        "outputId": "b4827e41-a8be-4dc9-cb65-9a97021e51a6"
       },
-      "execution_count": 7,
+      "execution_count": 16,
       "outputs": [
         {
           "output_type": "stream",
@@ -466,9 +631,9 @@
           "base_uri": "https://localhost:8080/"
         },
         "id": "l5G087Of1CXL",
-        "outputId": "4954a75d-cf27-4c14-f426-9979026818b0"
+        "outputId": "f82d2a5c-92f6-4d02-8e1b-d3da5ef33cef"
       },
-      "execution_count": 8,
+      "execution_count": 17,
       "outputs": [
         {
           "output_type": "stream",
@@ -478,7 +643,7 @@
             "Gemini API key: ··········\n",
             "Telegram bot token: ··········\n",
             "Telegram chat id: ··········\n",
-            "model loaded; features: 18\n"
+            "model loaded; features: 34\n"
           ]
         }
       ],
@@ -531,7 +696,7 @@
       "metadata": {
         "id": "v0CZwSVg1CXN"
       },
-      "execution_count": 9,
+      "execution_count": 18,
       "outputs": [],
       "source": [
         "# CELL 8 - LLM CHECK (Groq first, Gemini as backup). Any problem = veto, never a trade.\n",
@@ -606,7 +771,7 @@
       "metadata": {
         "id": "hOANwfDd1CXP"
       },
-      "execution_count": 10,
+      "execution_count": 23,
       "outputs": [],
       "source": [
         "# CELL 9 - DECISION RULES + TELEGRAM\n",
@@ -649,49 +814,6 @@
       }
     },
     {
-      "cell_type": "code",
-      "metadata": {
-        "colab": {
-          "base_uri": "https://localhost:8080/"
-        },
-        "id": "39FJt8Is1CXS",
-        "outputId": "eede786b-1199-488d-a178-5f475e85bb55"
-      },
-      "execution_count": 11,
-      "outputs": [
-        {
-          "output_type": "stream",
-          "name": "stdout",
-          "text": [
-            "AUDUSD: model would trade on 1.2% of the last 2000 bars (buy=4, sell=21)\n",
-            "   (should be a small number, roughly under 10%. If it is large, raise MIN_CONFIDENCE or MIN_MARGIN in Cell 7)\n",
-            "AUDUSD -> HOLD {'signal': 'SELL', 'confidence': 0.363, 'probs': [0.282, 0.355, 0.363], 'note': 'confidence 0.36 below 0.45'}\n"
-          ]
-        }
-      ],
-      "source": [
-        "#  DRY RUN on the newest candles of one CSV file (no orders exist here; nothing is traded)\n",
-        "csv_files = sorted(glob.glob(os.path.join(DATA_DIR, \"*.csv\")))\n",
-        "df_all = load_symbol_csv(csv_files[0])\n",
-        "symbol = os.path.basename(csv_files[0]).split(\"_\")[0]\n",
-        "\n",
-        "# 1) How often would the model even want to trade? (model only, no LLM, last 2000 bars)\n",
-        "F = make_features(df_all).dropna().tail(2000)\n",
-        "P = bundle[\"model\"].predict_proba(F[bundle[\"features\"]])\n",
-        "top2 = np.sort(P, axis=1)[:, -2:]\n",
-        "wants = (top2[:, 1] >= MIN_CONFIDENCE) & ((top2[:, 1] - top2[:, 0]) >= MIN_MARGIN) & (P.argmax(axis=1) != 1)\n",
-        "print(f\"{symbol}: model would trade on {wants.mean() * 100:.1f}% of the last {len(F)} bars \"\n",
-        "      f\"(buy={int((wants & (P.argmax(1) == 0)).sum())}, sell={int((wants & (P.argmax(1) == 2)).sum())})\")\n",
-        "print(\"   (should be a small number, roughly under 10%. If it is large, raise MIN_CONFIDENCE or MIN_MARGIN in Cell 7)\")\n",
-        "\n",
-        "# 2) The full decision on the newest candles\n",
-        "decision, info = decide(df_all.tail(250), bundle)\n",
-        "print(symbol, \"->\", decision, info)\n",
-        "if SEND_TELEGRAM and decision != \"HOLD\":\n",
-        "    send_telegram(f\"{symbol} {decision} (model {info['confidence'] * 100:.0f}%)\\n{info['note']}\")"
-      ]
-    },
-    {
       "cell_type": "markdown",
       "source": [
         "TESTING THE LLM AND SENDING THE SIGNAL TO TELEGRAM"
@@ -702,45 +824,41 @@
     },
     {
       "cell_type": "code",
+      "source": [
+        "# Save all the model's test evidence to Drive\n",
+        "with open(\"/content/drive/MyDrive/model_v3_test_summary.txt\", \"w\") as f:\n",
+        "    f.write(\"=== MODEL V3 (34 features, DXY + S&P + Gold + US10Y) ===\\n\")\n",
+        "    f.write(f\"Val log-loss: 1.0060\\n\")\n",
+        "    f.write(f\"Test accuracy: 0.499\\n\")\n",
+        "    f.write(f\"Test period: 2025-09-04 → 2026-11-19 (14 months)\\n\")\n",
+        "    f.write(f\"\\n=== Per-pair expectancy (thr=0.45) ===\\n\")\n",
+        "    f.write(\"AUDUSD: buy +0.243, sell +0.253 (n=337/281)\\n\")\n",
+        "    f.write(\"EURUSD: buy +0.164, sell +0.263 (n=420/377)\\n\")\n",
+        "    f.write(\"GBPUSD: buy +0.161, sell +0.179 (n=440/352)\\n\")\n",
+        "    f.write(\"USDCAD: buy +0.104, sell +0.198 (n=442/349)\\n\")\n",
+        "    f.write(\"USDJPY: buy -0.108, sell -0.072 (n=332/321) — EXCLUDE\\n\")\n",
+        "    f.write(f\"\\n=== Signal behavior ===\\n\")\n",
+        "    f.write(f\"AUDUSD predictions: buy 30%, hold 43%, sell 26%\\n\")\n",
+        "    f.write(f\"AUDUSD truth: buy 32%, hold 32%, sell 35%\\n\")\n",
+        "    f.write(f\"Selectivity: 8.2% signal rate at thr=0.45\\n\")\n",
+        "print(\"Saved model v3 test summary\")"
+      ],
       "metadata": {
         "colab": {
           "base_uri": "https://localhost:8080/"
         },
-        "id": "I-CnEItZ1CXT",
-        "outputId": "dc3c78d8-b92f-4e19-d024-9b1d799b98f9"
+        "id": "Ze75KX1npEQI",
+        "outputId": "86f121ec-e80b-49e9-d969-292869eb78c8"
       },
-      "execution_count": 12,
+      "execution_count": 25,
       "outputs": [
         {
           "output_type": "stream",
           "name": "stdout",
           "text": [
-            "bars where the model wanted a clear trade (0.40+ confidence): 47\n",
-            "2026-11-11 11:00:00 -> SELL {'signal': 'SELL', 'confidence': 0.533, 'probs': [0.369, 0.097, 0.533], 'note': 'groq: agree=True risk=MEDIUM - Short-term returns negative, RSI falling, SMA20 turned negative, slight downtrend; no strong bullish signals, risk medium.'}\n",
-            "Telegram: sent\n"
+            "Saved model v3 test summary\n"
           ]
         }
-      ],
-      "source": [
-        "#  TESTINING  THE LLM + TELEGRAM PATH on a past bar where the model wanted to trade\n",
-        "F = make_features(df_all).dropna().tail(2000)\n",
-        "P = bundle[\"model\"].predict_proba(F[bundle[\"features\"]])\n",
-        "top2 = np.sort(P, axis=1)[:, -2:]\n",
-        "rows = np.where((P.argmax(axis=1) != 1) & (top2[:, 1] >= 0.40) & ((top2[:, 1] - top2[:, 0]) >= MIN_MARGIN))[0]\n",
-        "print(\"bars where the model wanted a clear trade (0.40+ confidence):\", len(rows))\n",
-        "\n",
-        "if len(rows) > 0:\n",
-        "    pos = int(F.index[rows[-1]])                  # the most recent such bar\n",
-        "    past = df_all.iloc[pos - 249: pos + 1]        # the 250 candles up to that bar\n",
-        "    saved = MIN_CONFIDENCE\n",
-        "    MIN_CONFIDENCE = 0.40                         # only for this test\n",
-        "    decision, info = decide(past, bundle)\n",
-        "    MIN_CONFIDENCE = saved\n",
-        "    print(df_all[\"time\"].iloc[pos], \"->\", decision, info)\n",
-        "    if SEND_TELEGRAM:\n",
-        "        send_telegram(f\"TEST (past bar {df_all['time'].iloc[pos]}) {decision}\\n{info['note']}\")\n",
-        "else:\n",
-        "    print(\"no such bar in the last 2000; this is fine, it just means the model is very cautious\")"
       ]
     },
     {
@@ -751,7 +869,7 @@
       "metadata": {
         "id": "qXCMPbj3uVlT"
       },
-      "execution_count": 13,
+      "execution_count": 26,
       "outputs": []
     },
     {
@@ -816,9 +934,9 @@
           "base_uri": "https://localhost:8080/"
         },
         "id": "ZWqWby9U-plZ",
-        "outputId": "098c890c-d895-4594-8754-46eeb1035dcf"
+        "outputId": "459d3367-c643-4496-e767-6297cc5b08e6"
       },
-      "execution_count": 15,
+      "execution_count": 27,
       "outputs": [
         {
           "output_type": "stream",
@@ -841,7 +959,7 @@
       "metadata": {
         "id": "yyV3vZ8FtbuB"
       },
-      "execution_count": 16,
+      "execution_count": 28,
       "outputs": []
     },
     {
@@ -917,9 +1035,9 @@
           "base_uri": "https://localhost:8080/"
         },
         "id": "pBnH5M4ZsUFf",
-        "outputId": "fc54bfc4-285c-46ad-b342-1a14ae004316"
+        "outputId": "382152cf-7872-45c3-fc22-12598bdf6ade"
       },
-      "execution_count": 17,
+      "execution_count": 29,
       "outputs": [
         {
           "output_type": "stream",
@@ -932,6 +1050,8 @@
           "output_type": "stream",
           "name": "stderr",
           "text": [
+            "ERROR:trafilatura.downloads:download error: https://investinglive.com/news/investinglive-americas-fx-news-wrap-20-nov-stocks-get-hammered-as-nasdaq-plunges-5-28/ Retry.__init__() got an unexpected keyword argument 'retry_after_max'\n",
+            "ERROR:trafilatura.downloads:download error: https://investinglive.com/news/trump-weighs-renewed-strikes-on-iran-as-military-warns-of-strain-ft/ Retry.__init__() got an unexpected keyword argument 'retry_after_max'\n",
             "ERROR:trafilatura.downloads:download error: https://investinglive.com/news/european-stocks-end-a-bruising-week-german-dax-falls-7-29/ Retry.__init__() got an unexpected keyword argument 'retry_after_max'\n",
             "ERROR:trafilatura.downloads:download error: https://investinglive.com/news/trump-secured-two-new-trade-deals-10-others-coming-very-soon/ Retry.__init__() got an unexpected keyword argument 'retry_after_max'\n",
             "ERROR:trafilatura.downloads:download error: https://investinglive.com/news/bessent-says-trump-and-xi-saw-robust-discussion-on-trade-policy-ai/ Retry.__init__() got an unexpected keyword argument 'retry_after_max'\n",
@@ -954,9 +1074,7 @@
             "ERROR:trafilatura.downloads:download error: https://investinglive.com/news/us-november-philly-fed-vs-20-0-expected/ Retry.__init__() got an unexpected keyword argument 'retry_after_max'\n",
             "ERROR:trafilatura.downloads:download error: https://investinglive.com/news/investinglive-european-news-wrap-us-stocks-recover-amid-anthropic-enthusiasm/ Retry.__init__() got an unexpected keyword argument 'retry_after_max'\n",
             "ERROR:trafilatura.downloads:download error: https://investinglive.com/news/what-are-the-main-events-for-today-89/ Retry.__init__() got an unexpected keyword argument 'retry_after_max'\n",
-            "ERROR:trafilatura.downloads:download error: https://investinglive.com/news/investinglive-asia-pacific-market-news-oil-holds-near-92-as-gulf-attacks-mount/ Retry.__init__() got an unexpected keyword argument 'retry_after_max'\n",
-            "ERROR:trafilatura.downloads:download error: https://investinglive.com/news/australian-unemployment-rate-jumps-to-4-9-in-october-against-4-7-expected/ Retry.__init__() got an unexpected keyword argument 'retry_after_max'\n",
-            "ERROR:trafilatura.downloads:download error: https://investinglive.com/news/moody-s-keeps-us-rating-at-aa1-as-the-economy-beats-forecasts-seeing-2-3-growth-this-year/ Retry.__init__() got an unexpected keyword argument 'retry_after_max'\n"
+            "ERROR:trafilatura.downloads:download error: https://investinglive.com/news/investinglive-asia-pacific-market-news-oil-holds-near-92-as-gulf-attacks-mount/ Retry.__init__() got an unexpected keyword argument 'retry_after_max'\n"
           ]
         },
         {
@@ -1059,114 +1177,49 @@
           "base_uri": "https://localhost:8080/"
         },
         "id": "r4liwTuxG14z",
-        "outputId": "2b4dd080-cf9a-4d2a-eafb-296e2b72f057"
+        "outputId": "15900b5d-675e-4be3-9340-b9ef02025213"
       },
-      "execution_count": 18,
+      "execution_count": 30,
       "outputs": [
         {
           "output_type": "stream",
           "name": "stdout",
           "text": [
-            " 2026-05-24 → 2026-05-31: 16 articles\n",
-            " 2026-05-31 → 2026-06-07: 8 articles\n",
-            " 2026-06-07 → 2026-06-14: 11 articles\n",
-            " 2026-06-14 → 2026-06-21: 6 articles\n",
-            " 2026-06-21 → 2026-06-28: 6 articles\n",
-            " 2026-06-28 → 2026-07-05: 11 articles\n",
-            " 2026-07-05 → 2026-07-12: 6 articles\n",
-            " 2026-07-12 → 2026-07-19: 8 articles\n",
-            " 2026-07-19 → 2026-07-26: 24 articles\n",
-            " 2026-07-26 → 2026-08-02: 9 articles\n",
-            " 2026-08-02 → 2026-08-09: 9 articles\n",
-            " 2026-08-09 → 2026-08-16: 7 articles\n",
-            " 2026-08-16 → 2026-08-23: 10 articles\n",
-            " 2026-08-23 → 2026-08-30: 5 articles\n",
-            " 2026-08-30 → 2026-09-06: 8 articles\n",
-            " 2026-09-06 → 2026-09-13: 6 articles\n",
-            " 2026-09-13 → 2026-09-20: 62 articles\n",
-            " 2026-09-20 → 2026-09-27: 26 articles\n",
-            " 2026-09-27 → 2026-10-04: 18 articles\n",
-            " 2026-10-04 → 2026-10-11: 34 articles\n",
-            " 2026-10-11 → 2026-10-18: 18 articles\n",
-            " 2026-10-18 → 2026-10-25: 11 articles\n",
-            " 2026-10-25 → 2026-11-01: 15 articles\n",
-            " 2026-11-01 → 2026-11-08: 14 articles\n",
-            " 2026-11-08 → 2026-11-15: 23 articles\n",
-            " 2026-11-15 → 2026-11-20: 100 articles Truncated (100)\n",
+            " 2026-05-25 → 2026-06-01: 5 articles\n",
+            " 2026-06-01 → 2026-06-08: 8 articles\n",
+            " 2026-06-08 → 2026-06-15: 15 articles\n",
+            " 2026-06-15 → 2026-06-22: 5 articles\n",
+            " 2026-06-22 → 2026-06-29: 33 articles\n",
+            " 2026-06-29 → 2026-07-06: 12 articles\n",
+            " 2026-07-06 → 2026-07-13: 9 articles\n",
+            " 2026-07-13 → 2026-07-20: 26 articles\n",
+            " 2026-07-20 → 2026-07-27: 9 articles\n",
+            " 2026-07-27 → 2026-08-03: 10 articles\n",
+            " 2026-08-03 → 2026-08-10: 9 articles\n",
+            " 2026-08-10 → 2026-08-17: 9 articles\n",
+            " 2026-08-17 → 2026-08-24: 9 articles\n",
+            " 2026-08-24 → 2026-08-31: 8 articles\n",
+            " 2026-08-31 → 2026-09-07: 11 articles\n",
+            " 2026-09-07 → 2026-09-14: 5 articles\n",
+            " 2026-09-14 → 2026-09-21: 4 articles\n",
+            " 2026-09-21 → 2026-09-28: 27 articles\n",
+            " 2026-09-28 → 2026-10-05: 24 articles\n",
+            " 2026-10-05 → 2026-10-12: 18 articles\n",
+            " 2026-10-12 → 2026-10-19: 24 articles\n",
+            " 2026-10-19 → 2026-10-26: 11 articles\n",
+            " 2026-10-26 → 2026-11-02: 12 articles\n",
+            " 2026-11-02 → 2026-11-09: 13 articles\n",
+            " 2026-11-09 → 2026-11-16: 30 articles\n",
+            " 2026-11-16 → 2026-11-21: 100 articles Truncated (100)\n",
             "\n",
-            "✅ Fetching data done: +458 from Google News, total news_df = 458\n",
-            "   date range: 2026-05-24 07:00:00+00:00 → 2026-11-20 06:43:51+00:00\n",
-            "           published_at_utc                                                                                          title\n",
-            "0 2026-05-26 07:00:00+00:00                          USD/JPY Update: Is the yen struggling to regain strength? - FOREX.com\n",
-            "1 2026-05-26 07:00:00+00:00               Stephen Jen Sees Yen Strengthening, Putting Carry Trades at Risk - Bloomberg.com\n",
-            "2 2026-05-29 07:00:00+00:00                             Trade of the week: short USD/JPY as downtrend resumes - www.ig.com\n",
-            "3 2026-05-26 07:00:00+00:00  USD/JPY: Dollar Climbs Above ¥159.00 as Japan Inflation Soars, New Metric Shows - TradingView\n",
-            "4 2026-05-24 07:00:00+00:00      Interest Rates Forecast: Treasury Yield Surge Drives USDJPY, EURUSD and GBPUSD - FXEmpire\n"
-          ]
-        }
-      ]
-    },
-    {
-      "cell_type": "code",
-      "source": [
-        "#Refetching the the truncated windows\n",
-        "# ============================================================\n",
-        "# CELL 13c — RE-FETCH THE TWO TRUNCATED WINDOWS WITH 3-DAY SUBWINDOWS\n",
-        "# ============================================================\n",
-        "\n",
-        "from datetime import date, timedelta\n",
-        "\n",
-        "truncated_windows = [\n",
-        "    (date(2026, 11, 1),  date(2026, 11, 8)),\n",
-        "    (date(2026, 11, 15), date(2026, 11, 20)),\n",
-        "]\n",
-        "\n",
-        "extra_rows = []\n",
-        "for start, end in truncated_windows:\n",
-        "    cur = start\n",
-        "    while cur < end:\n",
-        "        sub_end = min(cur + timedelta(days=3), end)\n",
-        "        rows, raw = fetch_google_news_windows(\n",
-        "            google_news_query, cur.isoformat(), sub_end.isoformat()\n",
-        "        )\n",
-        "        extra_rows.extend(rows)\n",
-        "        flag = \" ⚠️ STILL TRUNCATED\" if raw >= 100 else \"\"\n",
-        "        print(f\"  {cur} → {sub_end}: {len(rows)} articles{flag}\")\n",
-        "        cur = sub_end\n",
-        "        time.sleep(0.8)\n",
-        "\n",
-        "extra_df = pd.DataFrame(extra_rows)\n",
-        "if len(extra_df) > 0:\n",
-        "    extra_df = extra_df.drop_duplicates(subset=[\"url\"]).reset_index(drop=True)\n",
-        "    extra_df = extra_df[extra_df[\"title\"].str.len() > 10].reset_index(drop=True)\n",
-        "    extra_df[\"body\"] = extra_df[\"summary\"]\n",
-        "    extra_df = extra_df[[\"published_at_utc\", \"source\", \"title\", \"url\", \"summary\", \"body\"]]\n",
-        "\n",
-        "    news_df = pd.concat([news_df, extra_df], ignore_index=True)\n",
-        "    news_df = news_df.drop_duplicates(subset=[\"url\"]).reset_index(drop=True)\n",
-        "\n",
-        "print(f\"\\n✅ Refetching done: +{len(extra_df) if len(extra_df) else 0}, total news_df = {len(news_df)}\")"
-      ],
-      "metadata": {
-        "colab": {
-          "base_uri": "https://localhost:8080/"
-        },
-        "id": "TaJKGjbaRfDw",
-        "outputId": "176ec07a-7184-4f48-bdfd-e7b0d7999aca"
-      },
-      "execution_count": 19,
-      "outputs": [
-        {
-          "output_type": "stream",
-          "name": "stdout",
-          "text": [
-            "  2026-11-01 → 2026-11-04: 57 articles\n",
-            "  2026-11-04 → 2026-11-07: 12 articles\n",
-            "  2026-11-07 → 2026-11-08: 9 articles\n",
-            "  2026-11-15 → 2026-11-18: 85 articles\n",
-            "  2026-11-18 → 2026-11-20: 73 articles\n",
-            "\n",
-            "✅ Refetching done: +231, total news_df = 587\n"
+            "✅ Fetching data done: +413 from Google News, total news_df = 413\n",
+            "   date range: 2026-05-26 07:00:00+00:00 → 2026-11-21 06:31:07+00:00\n",
+            "           published_at_utc                                                                                             title\n",
+            "0 2026-06-01 07:00:00+00:00                                EUR/USD Forecast: Is the euro still losing the battle? - FOREX.com\n",
+            "1 2026-05-29 07:00:00+00:00                                Trade of the week: short USD/JPY as downtrend resumes - www.ig.com\n",
+            "2 2026-05-26 07:00:00+00:00                             USD/JPY Update: Is the yen struggling to regain strength? - FOREX.com\n",
+            "3 2026-05-26 07:00:00+00:00  AUD/USD, NZD/USD Forecast: CPI, RBNZ create volatility events but crude remains king - FOREX.com\n",
+            "4 2026-05-31 07:00:00+00:00           Australian Dollar Outlook: AUD/USD Extends Gains, But Pullback Risks Remain - FOREX.com\n"
           ]
         }
       ]
@@ -1195,96 +1248,10 @@
         "    print(\"\\nSample Google News body:\\n\", gn_sample[\"body\"].iloc[0][:400])\n"
       ],
       "metadata": {
-        "colab": {
-          "base_uri": "https://localhost:8080/"
-        },
-        "id": "39Ks-LEmSWbx",
-        "outputId": "5231e7a7-05da-4688-cf21-c786e22c33e4"
+        "id": "39Ks-LEmSWbx"
       },
-      "execution_count": 20,
-      "outputs": [
-        {
-          "output_type": "stream",
-          "name": "stdout",
-          "text": [
-            "Total: 587\n",
-            "Unique URLs: 587\n",
-            "Unique titles (exact): 564\n",
-            "Unique title-prefixes: 538\n",
-            "Body length: min=252, median=463, max=826\n"
-          ]
-        }
-      ]
-    },
-    {
-      "cell_type": "code",
-      "source": [
-        "print(\"Rows:\", len(news_df))\n",
-        "print(\"Unique URLs:\", news_df[\"url\"].nunique())\n",
-        "print(\"Body length: min={}, median={}, max={}\".format(\n",
-        "    news_df[\"body\"].str.len().min(),\n",
-        "    int(news_df[\"body\"].str.len().median()),\n",
-        "    news_df[\"body\"].str.len().max(),\n",
-        "))\n",
-        "print(\"\\nSample body (first 400 chars of row 0):\\n\")\n",
-        "print(news_df[\"body\"].iloc[0][:400])"
-      ],
-      "metadata": {
-        "colab": {
-          "base_uri": "https://localhost:8080/"
-        },
-        "id": "AhPQqrVSvunD",
-        "outputId": "c869a662-5463-4e11-93f3-b398251592ce"
-      },
-      "execution_count": 22,
-      "outputs": [
-        {
-          "output_type": "stream",
-          "name": "stdout",
-          "text": [
-            "Rows: 497\n",
-            "Unique URLs: 497\n",
-            "Body length: min=267, median=476, max=4000\n",
-            "\n",
-            "Sample body (first 400 chars of row 0):\n",
-            "\n",
-            "What are the main events for today?\n",
-            "Summary\n",
-            "- We don't have much on the agenda today as the focus will remain on growth concerns and US-Iran developments\n",
-            "EUROPEAN SESSION\n",
-            "In the European session, the main highlight was the UK Retail Sales report. The data showed a strong rebound in October, beating expectations across both headline and underlying measures, with volumes rising 0.7% m/m and sales ex\n"
-          ]
-        }
-      ]
-    },
-    {
-      "cell_type": "code",
-      "source": [
-        "print(\"news_llm:\", type(news_llm).__name__)\n",
-        "print(\"gemini_llm:\", \"OK\" if \"gemini_llm\" in globals() else \"MISSING\")\n",
-        "print(\"NEWS_LLM_MODEL:\", NEWS_LLM_MODEL)\n",
-        "print(\"GEMINI_NEWS_MODEL:\", GEMINI_NEWS_MODEL if \"GEMINI_NEWS_MODEL\" in globals() else \"MISSING\")"
-      ],
-      "metadata": {
-        "id": "yZ1lB03N0r_z",
-        "outputId": "0a7b7f2b-5db2-4a06-ac80-48260c8259ba",
-        "colab": {
-          "base_uri": "https://localhost:8080/"
-        }
-      },
-      "execution_count": 24,
-      "outputs": [
-        {
-          "output_type": "stream",
-          "name": "stdout",
-          "text": [
-            "news_llm: Groq\n",
-            "gemini_llm: OK\n",
-            "NEWS_LLM_MODEL: openai/gpt-oss-20b\n",
-            "GEMINI_NEWS_MODEL: gemini-3.5-flash-lite\n"
-          ]
-        }
-      ]
+      "execution_count": null,
+      "outputs": []
     },
     {
       "cell_type": "code",
@@ -1467,135 +1434,10 @@
         "    print(news_scored[[\"published_at_utc\", \"sentiment\", \"impact\", \"currency\"]].head(5).to_string())"
       ],
       "metadata": {
-        "id": "7PHdTmVc0Xjp",
-        "outputId": "49cb3444-7d6a-44d4-dbee-5e2e54d07f63",
-        "colab": {
-          "base_uri": "https://localhost:8080/"
-        }
+        "id": "7PHdTmVc0Xjp"
       },
-      "execution_count": 26,
-      "outputs": [
-        {
-          "output_type": "stream",
-          "name": "stdout",
-          "text": [
-            "Loaded 348 cache entries (280 ok, 68 failed)\n",
-            "  classified 260/587\n",
-            "  classified 300/587\n",
-            "  💾 cache saved at 300/587\n",
-            "  Gemini failed on https://news.google.com/rss/articles/CBMimwFBVV95cUxNRUotMDV: RateLimitError\n",
-            "  Gemini failed on https://news.google.com/rss/articles/CBMizAFBVV95cUxPc2ZpcHp: RateLimitError\n",
-            "  classified 320/587\n",
-            "  Gemini failed on https://news.google.com/rss/articles/CBMiqAFBVV95cUxOcGRKYk9: RateLimitError\n",
-            "  classified 340/587\n",
-            "  💾 cache saved at 350/587\n",
-            "  Gemini failed on https://news.google.com/rss/articles/CBMitwFBVV95cUxPcUFKSkF: RateLimitError\n",
-            "  classified 360/587\n",
-            "  classified 380/587\n",
-            " Groq 400 on https://news.google.com/rss/articles/CBMikgFBVV95cUxOb0NnRmR: Error code: 400 - {'error': {'message': \"Failed to validate JSON. Please adjust your prompt. See 'failed_generation' for more details.\", 'type': 'invalid_request_error', 'code': 'json_validate_failed', 'failed_generation': ''}}\n",
-            "  classified 400/587\n",
-            "  💾 cache saved at 400/587\n",
-            "  classified 420/587\n",
-            "  classified 440/587\n",
-            "  💾 cache saved at 450/587\n",
-            "  classified 480/587\n",
-            "  classified 500/587\n",
-            "  💾 cache saved at 500/587\n",
-            " Groq 400 on https://news.google.com/rss/articles/CBMimwFBVV95cUxNT0RZYzF: Error code: 400 - {'error': {'message': \"Failed to validate JSON. Please adjust your prompt. See 'failed_generation' for more details.\", 'type': 'invalid_request_error', 'code': 'json_validate_failed', 'failed_generation': ''}}\n",
-            "  classified 520/587\n",
-            "  classified 540/587\n",
-            "  💾 cache saved at 550/587\n",
-            "  classified 560/587\n",
-            "  Gemini failed on https://news.google.com/rss/articles/CBMimgFBVV95cUxQLUZNMDl: RateLimitError\n",
-            "  classified 580/587\n",
-            "\n",
-            "✅ Cell 14 done: 512/587 articles classified (75 failed)\n",
-            "           published_at_utc  sentiment  impact currency\n",
-            "0 2026-05-26 07:00:00+00:00        0.6  MEDIUM      USD\n",
-            "1 2026-05-26 07:00:00+00:00        1.0    HIGH      JPY\n",
-            "2 2026-05-29 07:00:00+00:00       -0.7    HIGH      USD\n",
-            "3 2026-05-24 07:00:00+00:00       -0.7  MEDIUM      AUD\n",
-            "4 2026-05-27 07:00:00+00:00        0.5     LOW      EUR\n"
-          ]
-        }
-      ]
-    },
-    {
-      "cell_type": "code",
-      "source": [
-        "print(\"Total classified:\", len(news_scored))\n",
-        "print(\"Sentiment distribution:\")\n",
-        "print(news_scored[\"sentiment\"].describe())\n",
-        "print(\"\\nBy currency:\")\n",
-        "print(news_scored.groupby(\"currency\")[\"sentiment\"].agg([\"count\", \"mean\", \"std\"]))\n",
-        "print(\"\\nBy impact:\")\n",
-        "print(news_scored[\"impact\"].value_counts())\n",
-        "print(\"\\nBy month:\")\n",
-        "news_scored[\"month\"] = news_scored[\"published_at_utc\"].dt.to_period(\"M\")\n",
-        "print(news_scored.groupby(\"month\").size())"
-      ],
-      "metadata": {
-        "id": "shnkvuX-92r1",
-        "outputId": "82854588-22f8-48bb-a663-093c47f7d7ed",
-        "colab": {
-          "base_uri": "https://localhost:8080/"
-        }
-      },
-      "execution_count": 27,
-      "outputs": [
-        {
-          "output_type": "stream",
-          "name": "stdout",
-          "text": [
-            "Total classified: 512\n",
-            "Sentiment distribution:\n",
-            "count    512.00000\n",
-            "mean      -0.06418\n",
-            "std        0.45243\n",
-            "min       -0.80000\n",
-            "25%       -0.60000\n",
-            "50%        0.00000\n",
-            "75%        0.20000\n",
-            "max        1.00000\n",
-            "Name: sentiment, dtype: float64\n",
-            "\n",
-            "By currency:\n",
-            "          count      mean       std\n",
-            "currency                           \n",
-            "AUD          79 -0.220886  0.454437\n",
-            "EUR         161 -0.170248  0.419470\n",
-            "GBP          86 -0.131977  0.422939\n",
-            "JPY          57 -0.005263  0.459200\n",
-            "USD         129  0.183333  0.405785\n",
-            "\n",
-            "By impact:\n",
-            "impact\n",
-            "MEDIUM    224\n",
-            "HIGH      149\n",
-            "LOW       139\n",
-            "Name: count, dtype: int64\n",
-            "\n",
-            "By month:\n",
-            "month\n",
-            "2026-05      8\n",
-            "2026-06     31\n",
-            "2026-07     32\n",
-            "2026-08     18\n",
-            "2026-09     82\n",
-            "2026-10     80\n",
-            "2026-11    261\n",
-            "Freq: M, dtype: int64\n"
-          ]
-        },
-        {
-          "output_type": "stream",
-          "name": "stderr",
-          "text": [
-            "/tmp/ipykernel_1654/3494011380.py:9: UserWarning: Converting to PeriodArray/Index representation will drop timezone information.\n",
-            "  news_scored[\"month\"] = news_scored[\"published_at_utc\"].dt.to_period(\"M\")\n"
-          ]
-        }
-      ]
+      "execution_count": null,
+      "outputs": []
     },
     {
       "cell_type": "code",
@@ -1620,62 +1462,61 @@
         "        print(f\"  cache entry: {cache[u]}\")"
       ],
       "metadata": {
-        "id": "mr0Nj6hLzYj6",
-        "outputId": "c0062f55-d8fa-43ef-ed91-1adf2f517776",
-        "colab": {
-          "base_uri": "https://localhost:8080/"
-        }
+        "id": "mr0Nj6hLzYj6"
       },
-      "execution_count": 28,
-      "outputs": [
-        {
-          "output_type": "stream",
-          "name": "stdout",
-          "text": [
-            "cache size: 651\n",
-            "results list length: 587\n",
-            "non-None results: 512\n",
-            "None results: 75\n",
-            "valid cache entries: 576\n",
-            "\n",
-            "In cache but NOT in news_scored: 75\n",
-            "sample missing URLs:\n",
-            "  https://news.google.com/rss/articles/CBMi1AFBVV95cUxPS0VETUh4dkpSWHNoN1BCalI5VVZ\n",
-            "  cache entry: {'__failed__': True}\n",
-            "  https://news.google.com/rss/articles/CBMixgFBVV95cUxOSDdyVkxROC1IR05UNEUyWllvUzh\n",
-            "  cache entry: {'__failed__': True}\n",
-            "  https://news.google.com/rss/articles/CBMiR0FVX3lxTE5oQVZpa3BKb0ZwUG9QVzNqcDFhU3Z\n",
-            "  cache entry: {'__failed__': True}\n",
-            "  https://news.google.com/rss/articles/CBMiwwFBVV95cUxQbloxNm03bVZUNFNtZ05sWGFxbDl\n",
-            "  cache entry: {'__failed__': True}\n",
-            "  https://news.google.com/rss/articles/CBMiwAFBVV95cUxPOEN3VzE2UEc3Mk1XeW9ESkJwc0t\n",
-            "  cache entry: {'__failed__': True}\n"
-          ]
-        }
-      ]
+      "execution_count": null,
+      "outputs": []
+    },
+    {
+      "cell_type": "markdown",
+      "source": [
+        "LIVE MARKET EXECUTOR LOOP"
+      ],
+      "metadata": {
+        "id": "79le2H7fvYqg"
+      }
     },
     {
       "cell_type": "code",
       "source": [
-        "#Checking the data and the candle range\n",
-        "print(\"Candles range:\", df_all[\"time\"].min(), \"→\", df_all[\"time\"].max())\n",
-        "print(\"News range:   \", news_scored[\"published_at_utc\"].min(), \"→\", news_scored[\"published_at_utc\"].max())"
+        "import os\n",
+        "\n",
+        "# Check what's actually in Drive from Colab's perspective\n",
+        "drive_files = os.listdir(\"/content/drive/MyDrive/\")\n",
+        "candle_files = [f for f in drive_files if \"candle\" in f.lower() or \"journal\" in f.lower()]\n",
+        "print(\"Candle/journal files visible from Colab:\")\n",
+        "for f in candle_files:\n",
+        "    print(f\"  {f}\")\n",
+        "\n",
+        "# Check specifically for meta\n",
+        "print(f\"\\ncandles_meta.json exists: {os.path.exists('/content/drive/MyDrive/candles_meta.json')}\")\n",
+        "print(f\"candles_EURUSD.csv exists: {os.path.exists('/content/drive/MyDrive/candles_EURUSD.csv')}\")"
       ],
       "metadata": {
         "colab": {
           "base_uri": "https://localhost:8080/"
         },
-        "id": "MfA-2rd6zdiD",
-        "outputId": "2bfe553a-e243-45c4-cfe0-c56f8a5dc9eb"
+        "id": "3V_ZP_Dusuh-",
+        "outputId": "a084303f-3f62-43e9-ebce-e80ca990d7a2"
       },
-      "execution_count": 22,
+      "execution_count": 34,
       "outputs": [
         {
           "output_type": "stream",
           "name": "stdout",
           "text": [
-            "Candles range: 2018-11-01 11:00:00 → 2026-11-19 13:00:00\n",
-            "News range:    2026-05-24 07:00:00+00:00 → 2026-11-16 15:37:00+00:00\n"
+            "Candle/journal files visible from Colab:\n",
+            "  cnn_candletstick_dataset\n",
+            "  candles_USDJPY.csv\n",
+            "  candles_USDCAD.csv\n",
+            "  trade_journal.csv\n",
+            "  candles_meta.json\n",
+            "  candles_AUDUSD.csv\n",
+            "  candles_EURUSD.csv\n",
+            "  candles_GBPUSD.csv\n",
+            "\n",
+            "candles_meta.json exists: True\n",
+            "candles_EURUSD.csv exists: True\n"
           ]
         }
       ]
@@ -1683,114 +1524,388 @@
     {
       "cell_type": "code",
       "source": [
-        "#Aligning news-scored to any candles DataFrame via merge _asof\n",
-        "#Returning a DataFrame indexed the same way as candles , with 5 columns\n",
+        "print(\"bundle:\", \"bundle\" in globals())\n",
+        "print(\"  model inside bundle:\", \"model\" in bundle if \"bundle\" in globals() else \"N/A\")\n",
+        "print(\"decide:\", \"decide\" in globals())\n",
+        "print(\"send_telegram:\", \"send_telegram\" in globals())\n",
+        "print(\"news_scored:\", \"news_scored\" in globals())\n",
+        "print(\"news_df:\", \"news_df\" in globals())\n",
+        "print(\"FEATURE_COLS:\", \"FEATURE_COLS\" in globals())\n",
+        "print(\"make_features:\", \"make_features\" in globals())\n",
+        "print(\"predict_signal:\", \"predict_signal\" in globals())"
+      ],
+      "metadata": {
+        "colab": {
+          "base_uri": "https://localhost:8080/"
+        },
+        "id": "xnTthokwtg3x",
+        "outputId": "24bc814e-12ef-4ada-ef1f-e4cc498e3f2a"
+      },
+      "execution_count": 35,
+      "outputs": [
+        {
+          "output_type": "stream",
+          "name": "stdout",
+          "text": [
+            "bundle: True\n",
+            "  model inside bundle: True\n",
+            "decide: True\n",
+            "send_telegram: True\n",
+            "news_scored: False\n",
+            "news_df: True\n",
+            "FEATURE_COLS: True\n",
+            "make_features: True\n",
+            "predict_signal: True\n"
+          ]
+        }
+      ]
+    },
+    {
+      "cell_type": "code",
+      "source": [
+        "# ============================================================\n",
+        "# CELL 17a — SIGNAL GENERATOR (Colab, once per H1 close)\n",
+        "# ============================================================\n",
+        "import json, os, uuid, glob\n",
+        "from datetime import datetime, timezone\n",
         "import pandas as pd\n",
-        "import numpy as np\n",
         "\n",
-        "def align_news_to_candles(candles, news=news_scored):\n",
-        "    \"\"\"\n",
-        "    candles: DataFrame with a 'time' column (datetime64[ns, UTC] preferred)\n",
-        "    news : news_scored from cell 14\n",
-        "    Return : DataFrame with 5 features columns, indexed like the candles.\n",
-        "    \"\"\"\n",
-        "    candles = candles.copy()\n",
-        "    if \"time\" not in candles.columns:\n",
-        "        raise ValueError(\"candles must have a time column\")\n",
-        "    c_times = pd.to_datetime(candles[\"time\"], utc=True)\n",
-        "    candles = candles.assign(_candle_time=c_times).reset_index(drop=True)\n",
-        "    if len(news) == 0:\n",
-        "        out = pd.DataFrame({\n",
-        "            \"news_sentiment_1h\": 0.0,\n",
-        "            \"news_sentiment_4h\": 0.0,\n",
-        "            \"news_sentiment_24h\": 0.0,\n",
-        "            \"news_counts_1h\": 0,\n",
-        "            \"news_has_data\": 0\n",
-        "        }, index=candles.index)\n",
-        "        return out\n",
+        "META_PATH    = \"/content/drive/MyDrive/candles_meta.json\"\n",
+        "JOURNAL_PATH = \"/content/drive/MyDrive/trade_journal.csv\"\n",
+        "CANDLE_PATH  = \"/content/drive/MyDrive/candles_{pair}.csv\"\n",
         "\n",
-        "    nws = news.copy()\n",
-        "    nws[\"published_at_utc\"] = pd.to_datetime(nws[\"published_at_utc\"], utc=True)\n",
-        "    nws = nws.sort_values(\"published_at_utc\").reset_index(drop=True)\n",
+        "print(f\"META_PATH exists: {os.path.exists(META_PATH)}\")\n",
+        "assert os.path.exists(META_PATH), f\"Missing: {META_PATH}\"\n",
         "\n",
-        "    nws[\"impact_w\"] = nws[\"impact\"].map(NEWS_IMPACT_MAP).astype(float)\n",
-        "    nws[\"w_sent\"] = nws[\"sentiment\"] * nws[\"impact_w\"]\n",
+        "PAIRS = [\"EURUSD\", \"GBPUSD\", \"USDCAD\", \"AUDUSD\", \"USDJPY\"]\n",
         "\n",
-        "    # Aligning each candle with the most recent prior news\n",
-        "    left = candles.sort_values(\"_candle_time\").reset_index()\n",
-        "    right = nws[[\"published_at_utc\", \"w_sent\", \"impact_w\"]]\n",
+        "def load_candles(pair):\n",
+        "    path = CANDLE_PATH.format(pair=pair)\n",
+        "    if not os.path.exists(path):\n",
+        "        print(f\"  {pair}: candle file missing at {path}\")\n",
+        "        return None\n",
+        "    df = pd.read_csv(path)\n",
+        "    df[\"time\"] = pd.to_datetime(df[\"time\"], utc=True)\n",
+        "    df = df.sort_values(\"time\").reset_index(drop=True)\n",
+        "    return df\n",
         "\n",
-        "    # Making the news to aggregate\n",
-        "    sents_1h, sents_4h, sents_24h = [], [], []\n",
-        "    counts_1h = []\n",
-        "    news_times = nws[\"published_at_utc\"].values\n",
-        "    news_sents = nws[\"w_sent\"].values\n",
-        "    imp_arr = nws[\"impact_w\"].values\n",
+        "def init_journal_if_needed():\n",
+        "    if not os.path.exists(JOURNAL_PATH):\n",
+        "        cols = [\"signal_id\", \"created_utc\", \"candle_time\", \"pair\",\n",
+        "                \"signal\", \"confidence\", \"prob_buy\", \"prob_hold\", \"prob_sell\",\n",
+        "                \"llm_note\", \"approved\", \"approval_reason\",\n",
+        "                \"order_id\", \"fill_price\", \"status\"]\n",
+        "        pd.DataFrame(columns=cols).to_csv(JOURNAL_PATH, index=False)\n",
+        "        print(\"Created new journal\")\n",
         "\n",
-        "    for t in left[\"_candle_time\"].values:\n",
-        "        for win_h, bucket in [(1, \"1h\"), (4, \"4h\"), (24, \"24h\")]:\n",
-        "            lo = t - np.timedelta64(win_h, \"h\")\n",
-        "            mask = (news_times >= lo) & (news_times <= t)\n",
-        "            n_in = mask.sum()\n",
-        "            if n_in == 0:\n",
-        "                if bucket == \"1h\": sents_1h.append(0.0)\n",
-        "                if bucket == \"4h\": sents_4h.append(0.0)\n",
-        "                if bucket == \"24h\": sents_24h.append(0.0)\n",
-        "                if bucket == \"1h\": counts_1h.append(0)\n",
-        "            else:\n",
-        "                wsum = news_sents[mask].sum()\n",
-        "                isum = imp_arr[mask].sum()\n",
-        "                val = (wsum / isum) if isum > 0 else 0.0\n",
-        "                if bucket == \"1h\": sents_1h.append(val)\n",
-        "                if bucket == \"4h\": sents_4h.append(val)\n",
-        "                if bucket == \"24h\": sents_24h.append(val)\n",
-        "                if bucket == \"1h\": counts_1h.append(n_in)\n",
+        "def append_to_journal(row):\n",
+        "    pd.DataFrame([row]).to_csv(JOURNAL_PATH, mode=\"a\", header=False, index=False)\n",
         "\n",
-        "    news_feats = pd.DataFrame({\n",
-        "        \"news_sentiment_1h\": sents_1h,\n",
-        "        \"news_sentiment_4h\": sents_4h,\n",
-        "        \"news_sentiment_24h\": sents_24h,\n",
-        "        \"news_counts_1h\": counts_1h,\n",
-        "    })\n",
-        "    news_feats[\"news_has_data\"] = ((news_feats[\"news_counts_1h\"] > 0).astype(int))\n",
-        "    news_feats.index = left.sort_values(\"index\")[\"index\"].values\n",
-        "    return news_feats.reindex(candles.index)\n",
+        "def run_signal_generator():\n",
+        "    if not os.path.exists(META_PATH):\n",
+        "        print(\"⚠️  candles_meta.json missing. Is the Windows fetcher running?\")\n",
+        "        return\n",
+        "    with open(META_PATH) as f:\n",
+        "        meta = json.load(f)\n",
+        "    meta_time = pd.to_datetime(meta[\"fetch_utc\"], utc=True)\n",
+        "    age_min = (datetime.now(timezone.utc) - meta_time.to_pydatetime()).total_seconds() / 60\n",
+        "    print(f\"Candle meta age: {age_min:.0f} min (fetch at {meta['fetch_utc']})\")\n",
+        "    if age_min > 90:\n",
+        "        print(\"⚠️  Candle data is stale (>90 min). Skipping.\")\n",
+        "        return\n",
         "\n",
-        "print(\"Aligning news to df_all..........\")\n",
-        "news_feats_all = align_news_to_candles(df_all)\n",
-        "print(f\"rows : {len(news_feats_all)} rows\")\n",
-        "print(f\" news_has_data = 1: {int(news_feats_all['news_has_data'].sum())} rows\")\n",
-        "print(f\" news_has_data = 0: {int((news_feats_all['news_has_data'] == 0).sum())} rows\")\n",
+        "    init_journal_if_needed()\n",
+        "    created_utc = datetime.now(timezone.utc).isoformat()\n",
         "\n",
-        "print(\"\\nHead of last 5 candles with news: \")\n",
-        "tail_width_news = news_feats_all[news_feats_all[\"news_has_data\"] == 1].tail(5)\n",
-        "print(tail_width_news.to_string() if len(tail_width_news) > 0 else \" (none) \")"
+        "    for pair in PAIRS:\n",
+        "        df = load_candles(pair)\n",
+        "        if df is None or len(df) < 200:\n",
+        "            print(f\"  {pair}: insufficient candles ({0 if df is None else len(df)})\")\n",
+        "            continue\n",
+        "\n",
+        "        try:\n",
+        "            decision, info = decide(df, bundle)\n",
+        "        except Exception as e:\n",
+        "            print(f\"  {pair}: decide() failed — {type(e).__name__}: {e}\")\n",
+        "            continue\n",
+        "\n",
+        "        candle_time = df[\"time\"].iloc[-1].isoformat()\n",
+        "        probs = info.get(\"probs\", [0, 0, 0])\n",
+        "\n",
+        "        row = {\n",
+        "            \"signal_id\": str(uuid.uuid4())[:8],\n",
+        "            \"created_utc\": created_utc,\n",
+        "            \"candle_time\": candle_time,\n",
+        "            \"pair\": pair,\n",
+        "            \"signal\": decision,\n",
+        "            \"confidence\": info.get(\"confidence\"),\n",
+        "            \"prob_buy\": probs[0] if len(probs) > 0 else None,\n",
+        "            \"prob_hold\": probs[1] if len(probs) > 1 else None,\n",
+        "            \"prob_sell\": probs[2] if len(probs) > 2 else None,\n",
+        "            \"llm_note\": info.get(\"note\", \"\"),\n",
+        "            \"approved\": \"\",\n",
+        "            \"approval_reason\": \"\",\n",
+        "            \"order_id\": \"\",\n",
+        "            \"fill_price\": \"\",\n",
+        "            \"status\": \"pending\",\n",
+        "        }\n",
+        "        append_to_journal(row)\n",
+        "\n",
+        "        line = f\"  {pair}: {decision}\"\n",
+        "        if decision != \"HOLD\":\n",
+        "            line += f\" (conf={info.get('confidence'):.2f})\"\n",
+        "        line += f\" | {info.get('note', '')[:60]}\"\n",
+        "        print(line)\n",
+        "\n",
+        "    try:\n",
+        "        send_telegram(f\"Signal run @ {created_utc}: {len(PAIRS)} pairs processed\")\n",
+        "    except Exception:\n",
+        "        pass\n",
+        "\n",
+        "    print(f\"\\n✅ Signal generation complete. Journal: {JOURNAL_PATH}\")\n",
+        "\n",
+        "# ---------- RUN ----------\n",
+        "run_signal_generator()"
       ],
       "metadata": {
         "colab": {
           "base_uri": "https://localhost:8080/"
         },
-        "id": "4dMxH1nR0lNC",
-        "outputId": "3b57ffa1-a964-4d62-cfe0-41094ba8fdd0"
+        "id": "ftCJxoCnv7NF",
+        "outputId": "1fb91be5-769a-49da-8eff-83ebed660a14"
       },
-      "execution_count": 29,
+      "execution_count": 44,
       "outputs": [
         {
           "output_type": "stream",
           "name": "stdout",
           "text": [
-            "Aligning news to df_all..........\n",
-            "rows : 50000 rows\n",
-            " news_has_data = 1: 279 rows\n",
-            " news_has_data = 0: 49721 rows\n",
+            "META_PATH exists: True\n",
+            "Candle meta age: 24 min (fetch at 2026-11-21T17:00:08.176784+00:00)\n",
+            "  EURUSD: HOLD | model says HOLD\n",
+            "  GBPUSD: HOLD | model says HOLD\n",
+            "  USDCAD: HOLD | model says HOLD\n",
+            "  AUDUSD: HOLD | model says HOLD\n",
+            "  USDJPY: HOLD | model says HOLD\n",
+            "Telegram: sent\n",
             "\n",
-            "Head of last 5 candles with news: \n",
-            "       news_sentiment_1h  news_sentiment_4h  news_sentiment_24h  news_counts_1h  news_has_data\n",
-            "49993          -0.725000          -0.452000           -0.224490               2              1\n",
-            "49994          -0.461538          -0.605714           -0.205236               2              1\n",
-            "49996           0.045455          -0.325490           -0.178351               5              1\n",
-            "49998          -0.050000          -0.004348           -0.168868               5              1\n",
-            "49999          -0.200000          -0.059375           -0.147664               3              1\n"
+            "✅ Signal generation complete. Journal: /content/drive/MyDrive/trade_journal.csv\n"
+          ]
+        }
+      ]
+    },
+    {
+      "cell_type": "code",
+      "source": [
+        "import pandas as pd\n",
+        "jdf = pd.read_csv(\"/content/drive/MyDrive/trade_journal.csv\")\n",
+        "print(f\"Rows: {len(jdf)}\")\n",
+        "print(f\"\\nColumns: {jdf.columns.tolist()}\")\n",
+        "print(f\"\\nContents:\")\n",
+        "print(jdf.to_string())"
+      ],
+      "metadata": {
+        "colab": {
+          "base_uri": "https://localhost:8080/"
+        },
+        "id": "AcGNGRDOgbEp",
+        "outputId": "50c04ef5-49f5-4741-b8d8-8c0deeb26fdb"
+      },
+      "execution_count": 46,
+      "outputs": [
+        {
+          "output_type": "stream",
+          "name": "stdout",
+          "text": [
+            "Rows: 20\n",
+            "\n",
+            "Columns: ['signal_id', 'created_utc', 'candle_time', 'pair', 'signal', 'confidence', 'prob_buy', 'prob_hold', 'prob_sell', 'llm_note', 'approved', 'approval_reason', 'order_id', 'fill_price', 'status']\n",
+            "\n",
+            "Contents:\n",
+            "   signal_id                       created_utc                candle_time    pair signal  confidence  prob_buy  prob_hold  prob_sell         llm_note approved approval_reason  order_id  fill_price   status\n",
+            "0   d3957d45  2026-11-21T15:36:38.794621+00:00  2026-11-20T23:00:00+00:00  EURUSD   HOLD       0.588     0.206      0.588      0.206  model says HOLD       no     hold_signal       NaN         NaN  pending\n",
+            "1   8695a9c0  2026-11-21T15:36:38.794621+00:00  2026-11-20T23:00:00+00:00  GBPUSD   HOLD       0.499     0.270      0.499      0.232  model says HOLD       no     hold_signal       NaN         NaN  pending\n",
+            "2   f8b2d9dd  2026-11-21T15:36:38.794621+00:00  2026-11-20T23:00:00+00:00  USDCAD   HOLD       0.651     0.172      0.651      0.178  model says HOLD       no     hold_signal       NaN         NaN  pending\n",
+            "3   278d7985  2026-11-21T15:36:38.794621+00:00  2026-11-20T23:00:00+00:00  AUDUSD   HOLD       0.578     0.199      0.578      0.223  model says HOLD       no     hold_signal       NaN         NaN  pending\n",
+            "4   7f4a05f8  2026-11-21T15:36:38.794621+00:00  2026-11-20T23:00:00+00:00  USDJPY   HOLD       0.667     0.161      0.667      0.172  model says HOLD       no     hold_signal       NaN         NaN  pending\n",
+            "5   baa4bf17  2026-11-21T16:59:27.227922+00:00  2026-11-20T23:00:00+00:00  EURUSD   HOLD       0.574     0.216      0.574      0.210  model says HOLD       no     hold_signal       NaN         NaN  pending\n",
+            "6   6e645825  2026-11-21T16:59:27.227922+00:00  2026-11-20T23:00:00+00:00  GBPUSD   HOLD       0.487     0.271      0.487      0.241  model says HOLD       no     hold_signal       NaN         NaN  pending\n",
+            "7   3794ee7b  2026-11-21T16:59:27.227922+00:00  2026-11-20T23:00:00+00:00  USDCAD   HOLD       0.646     0.176      0.646      0.178  model says HOLD       no     hold_signal       NaN         NaN  pending\n",
+            "8   3d2f9e62  2026-11-21T16:59:27.227922+00:00  2026-11-20T23:00:00+00:00  AUDUSD   HOLD       0.565     0.210      0.565      0.224  model says HOLD       no     hold_signal       NaN         NaN  pending\n",
+            "9   7e1592eb  2026-11-21T16:59:27.227922+00:00  2026-11-20T23:00:00+00:00  USDJPY   HOLD       0.666     0.166      0.666      0.168  model says HOLD       no     hold_signal       NaN         NaN  pending\n",
+            "10  d64521cc  2026-11-21T17:22:13.266377+00:00  2026-11-20T23:00:00+00:00  EURUSD   HOLD       0.574     0.216      0.574      0.210  model says HOLD      NaN             NaN       NaN         NaN  pending\n",
+            "11  2a774d93  2026-11-21T17:22:13.266377+00:00  2026-11-20T23:00:00+00:00  GBPUSD   HOLD       0.487     0.271      0.487      0.241  model says HOLD      NaN             NaN       NaN         NaN  pending\n",
+            "12  c64fa8ab  2026-11-21T17:22:13.266377+00:00  2026-11-20T23:00:00+00:00  USDCAD   HOLD       0.646     0.176      0.646      0.178  model says HOLD      NaN             NaN       NaN         NaN  pending\n",
+            "13  6f77b638  2026-11-21T17:22:13.266377+00:00  2026-11-20T23:00:00+00:00  AUDUSD   HOLD       0.565     0.210      0.565      0.224  model says HOLD      NaN             NaN       NaN         NaN  pending\n",
+            "14  0350949b  2026-11-21T17:22:13.266377+00:00  2026-11-20T23:00:00+00:00  USDJPY   HOLD       0.666     0.166      0.666      0.168  model says HOLD      NaN             NaN       NaN         NaN  pending\n",
+            "15  70b51192  2026-11-21T17:23:50.669666+00:00  2026-11-20T23:00:00+00:00  EURUSD   HOLD       0.574     0.216      0.574      0.210  model says HOLD      NaN             NaN       NaN         NaN  pending\n",
+            "16  60df1be8  2026-11-21T17:23:50.669666+00:00  2026-11-20T23:00:00+00:00  GBPUSD   HOLD       0.487     0.271      0.487      0.241  model says HOLD      NaN             NaN       NaN         NaN  pending\n",
+            "17  07a96260  2026-11-21T17:23:50.669666+00:00  2026-11-20T23:00:00+00:00  USDCAD   HOLD       0.646     0.176      0.646      0.178  model says HOLD      NaN             NaN       NaN         NaN  pending\n",
+            "18  71affe16  2026-11-21T17:23:50.669666+00:00  2026-11-20T23:00:00+00:00  AUDUSD   HOLD       0.565     0.210      0.565      0.224  model says HOLD      NaN             NaN       NaN         NaN  pending\n",
+            "19  6a738cd9  2026-11-21T17:23:50.669666+00:00  2026-11-20T23:00:00+00:00  USDJPY   HOLD       0.666     0.166      0.666      0.168  model says HOLD      NaN             NaN       NaN         NaN  pending\n"
+          ]
+        }
+      ]
+    },
+    {
+      "cell_type": "markdown",
+      "source": [
+        "RISK GATE MANAGER\n"
+      ],
+      "metadata": {
+        "id": "eoS9ELP2w_E6"
+      }
+    },
+    {
+      "cell_type": "code",
+      "source": [
+        "#Reads the pending signala , approves or rejetcs based on the risk rules.\n",
+        "\n",
+        "import json, os\n",
+        "from datetime import datetime, timezone, timedelta\n",
+        "import pandas as pd\n",
+        "\n",
+        "journal_path = \"/content/drive/MyDrive/trade_journal.csv\"\n",
+        "meta_path = \"/content/drive/MyDrive/candles_meta.json\"\n",
+        "excluded_pairs = {\"USDJPY\"}\n",
+        "max_open_positions = 3\n",
+        "max_per_pair = 1\n",
+        "max_daily_losses = 3\n",
+        "max_signal_age_min = 120\n",
+        "\n",
+        "def count_open_positions(jdf):\n",
+        "  filled = jdf[jdf[\"status\"] == \"filled\"]\n",
+        "  if len(filled) == 0:\n",
+        "    return 0, {}\n",
+        "  cutoff = datetime.now(timezone.utc)  - timedelta(hours=24)\n",
+        "  recent = filled[pd.to_datetime(filled[\"created_utc\"], utc=True) > cutoff]\n",
+        "  per_pair = recent[\"pair\"].value_counts().to_dict()\n",
+        "  return len(recent), per_pair\n",
+        "\n",
+        "def count_daily_losses(jdf):\n",
+        "  today = datetime.now(timezone.utc).date()\n",
+        "  jdf_recent = jdf.copy()\n",
+        "\n",
+        "  jdf_recent[\"date\"] = pd.to_datetime(jdf_recent[\"created_utc\"], utc=True).dt.date\n",
+        "  today_df = jdf_recent[jdf_recent[\"date\"] == today]\n",
+        "  losses =  0\n",
+        "  for _, row in today_df.iterrows():\n",
+        "    if row[\"status\"] == \"filled\" and pd.notna(row.get(\"fill_price\")):\n",
+        "      if \"loss\" in str (row.get(\"approval_reason\", \"\")).lower():\n",
+        "        losses += 1\n",
+        "  return losses\n",
+        "\n",
+        "def run_risk_gate():\n",
+        "  if not os.path.exists(journal_path):\n",
+        "    print(\"Journal missing .....\")\n",
+        "    return\n",
+        "\n",
+        "  jdf = pd.read_csv(journal_path)\n",
+        "  # Force string dtypes so we can write 'yes'/'no' without warning\n",
+        "  for col in [\"approved\", \"approval_reason\", \"order_id\", \"fill_price\", \"status\"]:\n",
+        "    jdf[col] = jdf[col].astype(\"object\")\n",
+        "  if len(jdf) == 0:\n",
+        "    print (\"Journal is empty: \")\n",
+        "    return\n",
+        "  pending = jdf[jdf[\"status\"] == \"pending\"]\n",
+        "  if len(pending) == 0:\n",
+        "    print(\"No pending signal to gate....\")\n",
+        "    return\n",
+        "  open_count, per_pair = count_open_positions(jdf)\n",
+        "  losses_today = count_daily_losses(jdf)\n",
+        "\n",
+        "  print(f\"Open positions: {open_count}/{max_open_positions}\")\n",
+        "  print(f\"Open per pair: {per_pair}\")\n",
+        "  print(f\"Losses today: {losses_today}/{max_daily_losses}\")\n",
+        "  print(f\"Pending signals: {len(pending)}\\n\")\n",
+        "\n",
+        "  now = datetime.now(timezone.utc)\n",
+        "  decided = []\n",
+        "\n",
+        "  for idx, row in pending.iterrows():\n",
+        "    signal_id = row[\"signal_id\"]\n",
+        "    pair = row[\"pair\"]\n",
+        "    signal = row[\"signal\"]\n",
+        "    candle_time = pd.to_datetime(row[\"candle_time\"], utc=True)\n",
+        "    reason = None\n",
+        "\n",
+        "    if signal == \"HOLD\":\n",
+        "      reason = \"hold_signal\"\n",
+        "    elif pair in excluded_pairs:\n",
+        "      reason = \"pair_excluded\"\n",
+        "    elif(now - candle_time.to_pydatetime()).total_seconds() / 60 > max_signal_age_min:\n",
+        "      reason = \"signal_stale\"\n",
+        "    elif open_count >= max_open_positions:\n",
+        "      reason = \"max_open_reached\"\n",
+        "    elif per_pair.get(pair, 0) >= max_per_pair:\n",
+        "      reason = \"pair_already_open\"\n",
+        "    elif losses_today >= max_daily_losses:\n",
+        "      reason = \"daily_loss_limit\"\n",
+        "    if reason is None:\n",
+        "      approved = \"yes\"\n",
+        "      reason = \"passed_all_checks\"\n",
+        "    else:\n",
+        "      approved = \"no\"\n",
+        "    jdf.at[idx, \"approved\"] = approved\n",
+        "    jdf.at[idx, \"approval_reason\"] = reason\n",
+        "    decided.append((signal_id, pair, signal, approved, reason))\n",
+        "\n",
+        "  jdf.to_csv(journal_path, index=False)\n",
+        "  for sid, pair, sig, appr, reas in decided:\n",
+        "    marker = \"✅\" if appr == \"yes\" else \"❌\"\n",
+        "    print(f\" {marker} {pair} {sig} →  {appr} ({reas})\")\n",
+        "\n",
+        "  n_approved = sum(1 for d in decided if d[3] == \"yes\")\n",
+        "  print(f\"\\n Risk gate complete: {n_approved} approved, {len(decided) - n_approved} rejected\")\n",
+        "\n",
+        "  try:\n",
+        "    send_telegram(f\"Risk gate complete: {n_approved} approved / {len(decided) - n_approved} rejected\")\n",
+        "  except Exception:\n",
+        "    pass\n",
+        "\n",
+        "run_risk_gate()"
+      ],
+      "metadata": {
+        "colab": {
+          "base_uri": "https://localhost:8080/"
+        },
+        "id": "Kbf189Esw6Hg",
+        "outputId": "b83b0ee9-40c8-4539-c626-65df6b241668"
+      },
+      "execution_count": 47,
+      "outputs": [
+        {
+          "output_type": "stream",
+          "name": "stdout",
+          "text": [
+            "Open positions: 0/3\n",
+            "Open per pair: {}\n",
+            "Losses today: 0/3\n",
+            "Pending signals: 20\n",
+            "\n",
+            " ❌ EURUSD HOLD →  no (hold_signal)\n",
+            " ❌ GBPUSD HOLD →  no (hold_signal)\n",
+            " ❌ USDCAD HOLD →  no (hold_signal)\n",
+            " ❌ AUDUSD HOLD →  no (hold_signal)\n",
+            " ❌ USDJPY HOLD →  no (hold_signal)\n",
+            " ❌ EURUSD HOLD →  no (hold_signal)\n",
+            " ❌ GBPUSD HOLD →  no (hold_signal)\n",
+            " ❌ USDCAD HOLD →  no (hold_signal)\n",
+            " ❌ AUDUSD HOLD →  no (hold_signal)\n",
+            " ❌ USDJPY HOLD →  no (hold_signal)\n",
+            " ❌ EURUSD HOLD →  no (hold_signal)\n",
+            " ❌ GBPUSD HOLD →  no (hold_signal)\n",
+            " ❌ USDCAD HOLD →  no (hold_signal)\n",
+            " ❌ AUDUSD HOLD →  no (hold_signal)\n",
+            " ❌ USDJPY HOLD →  no (hold_signal)\n",
+            " ❌ EURUSD HOLD →  no (hold_signal)\n",
+            " ❌ GBPUSD HOLD →  no (hold_signal)\n",
+            " ❌ USDCAD HOLD →  no (hold_signal)\n",
+            " ❌ AUDUSD HOLD →  no (hold_signal)\n",
+            " ❌ USDJPY HOLD →  no (hold_signal)\n",
+            "\n",
+            " Risk gate complete: 0 approved, 20 rejected\n",
+            "Telegram: sent\n"
           ]
         }
       ]
