@@ -34,7 +34,7 @@
         "id": "O1WOFeXX1CW0",
         "outputId": "1fadbaae-1f1d-4380-92a4-784448700c41"
       },
-      "execution_count": 5,
+      "execution_count": null,
       "outputs": [
         {
           "output_type": "stream",
@@ -259,7 +259,7 @@
       "metadata": {
         "id": "gLUdJVfDlGOq"
       },
-      "execution_count": 6,
+      "execution_count": null,
       "outputs": []
     },
     {
@@ -307,7 +307,7 @@
         "id": "ro6q3P-EkkUU",
         "outputId": "d698671b-5329-446e-e2a8-1495f5f8c296"
       },
-      "execution_count": 7,
+      "execution_count": null,
       "outputs": [
         {
           "output_type": "stream",
@@ -381,7 +381,7 @@
         "id": "yaPmXb6lliuQ",
         "outputId": "8302ae76-566f-4179-b359-09cbaf968812"
       },
-      "execution_count": 10,
+      "execution_count": null,
       "outputs": [
         {
           "output_type": "stream",
@@ -410,7 +410,7 @@
         "id": "DYcOGLIl1CXF",
         "outputId": "64fc694e-a87d-4fea-c92c-72b619a1c12d"
       },
-      "execution_count": 11,
+      "execution_count": null,
       "outputs": [
         {
           "output_type": "stream",
@@ -462,7 +462,7 @@
         "id": "FZE-5df8jPDa",
         "outputId": "d8c55466-67ad-48d2-acc9-9220df9c95e3"
       },
-      "execution_count": 13,
+      "execution_count": null,
       "outputs": [
         {
           "output_type": "stream",
@@ -498,7 +498,7 @@
         "id": "Ma0J-Q1p1CXH",
         "outputId": "1db8465f-1f63-4214-f2c7-ce55ea9a0128"
       },
-      "execution_count": 14,
+      "execution_count": null,
       "outputs": [
         {
           "output_type": "stream",
@@ -598,7 +598,7 @@
         "id": "SHujTcKD1CXJ",
         "outputId": "b4827e41-a8be-4dc9-cb65-9a97021e51a6"
       },
-      "execution_count": 16,
+      "execution_count": null,
       "outputs": [
         {
           "output_type": "stream",
@@ -633,7 +633,7 @@
         "id": "l5G087Of1CXL",
         "outputId": "f82d2a5c-92f6-4d02-8e1b-d3da5ef33cef"
       },
-      "execution_count": 17,
+      "execution_count": null,
       "outputs": [
         {
           "output_type": "stream",
@@ -696,7 +696,7 @@
       "metadata": {
         "id": "v0CZwSVg1CXN"
       },
-      "execution_count": 18,
+      "execution_count": null,
       "outputs": [],
       "source": [
         "# CELL 8 - LLM CHECK (Groq first, Gemini as backup). Any problem = veto, never a trade.\n",
@@ -771,7 +771,7 @@
       "metadata": {
         "id": "hOANwfDd1CXP"
       },
-      "execution_count": 23,
+      "execution_count": null,
       "outputs": [],
       "source": [
         "# CELL 9 - DECISION RULES + TELEGRAM\n",
@@ -850,7 +850,7 @@
         "id": "Ze75KX1npEQI",
         "outputId": "86f121ec-e80b-49e9-d969-292869eb78c8"
       },
-      "execution_count": 25,
+      "execution_count": null,
       "outputs": [
         {
           "output_type": "stream",
@@ -869,7 +869,7 @@
       "metadata": {
         "id": "qXCMPbj3uVlT"
       },
-      "execution_count": 26,
+      "execution_count": null,
       "outputs": []
     },
     {
@@ -936,7 +936,7 @@
         "id": "ZWqWby9U-plZ",
         "outputId": "459d3367-c643-4496-e767-6297cc5b08e6"
       },
-      "execution_count": 27,
+      "execution_count": null,
       "outputs": [
         {
           "output_type": "stream",
@@ -959,7 +959,7 @@
       "metadata": {
         "id": "yyV3vZ8FtbuB"
       },
-      "execution_count": 28,
+      "execution_count": null,
       "outputs": []
     },
     {
@@ -1037,7 +1037,7 @@
         "id": "pBnH5M4ZsUFf",
         "outputId": "382152cf-7872-45c3-fc22-12598bdf6ade"
       },
-      "execution_count": 29,
+      "execution_count": null,
       "outputs": [
         {
           "output_type": "stream",
@@ -1179,7 +1179,7 @@
         "id": "r4liwTuxG14z",
         "outputId": "15900b5d-675e-4be3-9340-b9ef02025213"
       },
-      "execution_count": 30,
+      "execution_count": null,
       "outputs": [
         {
           "output_type": "stream",
@@ -1499,7 +1499,7 @@
         "id": "3V_ZP_Dusuh-",
         "outputId": "a084303f-3f62-43e9-ebce-e80ca990d7a2"
       },
-      "execution_count": 34,
+      "execution_count": null,
       "outputs": [
         {
           "output_type": "stream",
@@ -1541,7 +1541,7 @@
         "id": "xnTthokwtg3x",
         "outputId": "24bc814e-12ef-4ada-ef1f-e4cc498e3f2a"
       },
-      "execution_count": 35,
+      "execution_count": null,
       "outputs": [
         {
           "output_type": "stream",
@@ -1674,7 +1674,7 @@
         "id": "ftCJxoCnv7NF",
         "outputId": "1fb91be5-769a-49da-8eff-83ebed660a14"
       },
-      "execution_count": 44,
+      "execution_count": null,
       "outputs": [
         {
           "output_type": "stream",
@@ -1711,7 +1711,7 @@
         "id": "AcGNGRDOgbEp",
         "outputId": "50c04ef5-49f5-4741-b8d8-8c0deeb26fdb"
       },
-      "execution_count": 46,
+      "execution_count": null,
       "outputs": [
         {
           "output_type": "stream",
@@ -1872,7 +1872,7 @@
         "id": "Kbf189Esw6Hg",
         "outputId": "b83b0ee9-40c8-4539-c626-65df6b241668"
       },
-      "execution_count": 47,
+      "execution_count": null,
       "outputs": [
         {
           "output_type": "stream",
