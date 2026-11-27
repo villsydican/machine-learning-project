@@ -1,19 +1,4 @@
 {
-  "nbformat": 4,
-  "nbformat_minor": 0,
-  "metadata": {
-    "kernelspec": {
-      "name": "python3",
-      "display_name": "Python 3"
-    },
-    "language_info": {
-      "name": "python"
-    },
-    "colab": {
-      "provenance": [],
-      "include_colab_link": true
-    }
-  },
   "cells": [
     {
       "cell_type": "markdown",
@@ -27,20 +12,20 @@
     },
     {
       "cell_type": "code",
+      "execution_count": 42,
       "metadata": {
         "colab": {
           "base_uri": "https://localhost:8080/"
         },
         "id": "O1WOFeXX1CW0",
-        "outputId": "1fadbaae-1f1d-4380-92a4-784448700c41"
+        "outputId": "e2e569b1-f363-4f70-aa95-fea90a14d7c0"
       },
-      "execution_count": null,
       "outputs": [
         {
           "output_type": "stream",
           "name": "stdout",
           "text": [
-            "Mounted at /content/drive\n"
+            "Drive already mounted at /content/drive; to attempt to forcibly remount, call drive.mount(\"/content/drive\", force_remount=True).\n"
           ]
         }
       ],
@@ -72,14 +57,17 @@
     {
       "cell_type": "code",
       "source": [
-        "# CELL 2 - FUNCTIONS: load data, indicators, labels, cross-asset features, live prediction\n",
-        "\n",
+        "# CELL 2 - FUNCTIONS (5-feature version)\n",
         "DXY_COLS = [\"dxy_ret_1\", \"dxy_ret_4\", \"dxy_ret_24\", \"dxy_above_sma50\"]\n",
         "CROSS_ASSET_COLS = [\n",
         "    \"sp500_ret_1\", \"sp500_ret_4\", \"sp500_ret_24\", \"sp500_above_sma50\",\n",
         "    \"gold_ret_1\",  \"gold_ret_4\",  \"gold_ret_24\",  \"gold_above_sma50\",\n",
         "    \"us10y_ret_1\", \"us10y_ret_4\", \"us10y_ret_24\", \"us10y_above_sma50\",\n",
         "]\n",
+        "YIELD_COLS = [\"yield_spread\", \"us_2y_change_1d\", \"us_2y_zscore\", \"yield_spread_z\"]\n",
+        "\n",
+        "# NEW: final reduced feature set\n",
+        "FEATURE_COLS = [\"vol_regime\", \"hour_sin\", \"hour_cos\", \"range_pos\", \"atr_pct\"]\n",
         "\n",
         "def load_symbol_csv(path):\n",
         "    df = pd.read_csv(path)\n",
@@ -94,8 +82,6 @@
         "    return tr.rolling(n).mean()\n",
         "\n",
         "def make_features(df):\n",
-        "    \"\"\"Indicators that only use the PAST. Most are measured in ATR units, so EURUSD and USDJPY look comparable.\n",
-        "    Used for BOTH training and live prediction.\"\"\"\n",
         "    c, a = df[\"close\"], atr(df)\n",
         "    f = pd.DataFrame(index=df.index)\n",
         "    for n in (1, 3, 6, 12, 24):\n",
@@ -122,18 +108,15 @@
         "    return f\n",
         "\n",
         "# ============================================================\n",
-        "# CROSS-ASSET FEATURES (DXY, S&P 500, GOLD, US10Y)\n",
+        "# CROSS-ASSET + YIELD FEATURES (unchanged — used by build_symbol)\n",
         "# ============================================================\n",
         "def load_asset(path):\n",
-        "    \"\"\"Load any cross-asset CSV (time, close), UTC-normalize, sort by time.\"\"\"\n",
         "    d = pd.read_csv(path)\n",
         "    d.columns = [c.lower() for c in d.columns]\n",
         "    d[\"time\"] = pd.to_datetime(d[\"time\"], utc=True)\n",
         "    return d.sort_values(\"time\").reset_index(drop=True)\n",
         "\n",
         "def add_cross_asset_features(df, asset_df, prefix):\n",
-        "    \"\"\"Align one asset to df via merge_asof (backward, no lookahead),\n",
-        "    forward-fill weekend gaps, compute 4 features with given prefix.\"\"\"\n",
         "    d = df.copy()\n",
         "    d[\"time\"] = pd.to_datetime(d[\"time\"], utc=True)\n",
         "    a = asset_df.copy()\n",
@@ -152,12 +135,37 @@
         "    merged = merged.drop(columns=[f\"{prefix}_close\"])\n",
         "    return merged\n",
         "\n",
-        "# Backward-compat: keep add_dxy_features as a thin wrapper (in case other cells call it)\n",
-        "def add_dxy_features(df, dxy_df):\n",
-        "    return add_cross_asset_features(df, dxy_df, \"dxy\")\n",
+        "YIELD_PATH = \"/content/drive/MyDrive/yield_2y.csv\"\n",
+        "\n",
+        "def load_yields():\n",
+        "    d = pd.read_csv(YIELD_PATH)\n",
+        "    d[\"time\"] = pd.to_datetime(d[\"time\"], utc=True)\n",
+        "    return d.sort_values(\"time\").reset_index(drop=True)\n",
+        "\n",
+        "def add_yield_features(df):\n",
+        "    d = df.copy()\n",
+        "    d[\"time\"] = pd.to_datetime(d[\"time\"], utc=True)\n",
+        "    y = load_yields()\n",
+        "    merged = pd.merge_asof(\n",
+        "        d.sort_values(\"time\"),\n",
+        "        y[[\"time\", \"us_2y\", \"de_2y\"]],\n",
+        "        on=\"time\",\n",
+        "        direction=\"backward\",\n",
+        "    )\n",
+        "    merged[\"yield_spread\"] = merged[\"us_2y\"] - merged[\"de_2y\"]\n",
+        "    merged[\"us_2y_change_1d\"] = merged[\"us_2y\"].diff(1)\n",
+        "    merged[\"us_2y_zscore\"] = (\n",
+        "        (merged[\"us_2y\"] - merged[\"us_2y\"].rolling(100).mean())\n",
+        "        / merged[\"us_2y\"].rolling(100).std()\n",
+        "    )\n",
+        "    merged[\"yield_spread_z\"] = (\n",
+        "        (merged[\"yield_spread\"] - merged[\"yield_spread\"].rolling(100).mean())\n",
+        "        / merged[\"yield_spread\"].rolling(100).std()\n",
+        "    )\n",
+        "    merged = merged.drop(columns=[\"us_2y\", \"de_2y\"], errors=\"ignore\")\n",
+        "    return merged\n",
         "\n",
         "def label_at(high, low, close, i, a):\n",
-        "    \"\"\"0 = buy (price rose K*ATR first), 2 = sell (fell K*ATR first), 1 = hold (neither within HORIZON bars).\"\"\"\n",
         "    up, dn = close[i] + K_ATR * a, close[i] - K_ATR * a\n",
         "    for j in range(i + 1, min(i + 1 + HORIZON, len(close))):\n",
         "        hit_up, hit_dn = high[j] >= up, low[j] <= dn\n",
@@ -170,36 +178,33 @@
         "    return 1\n",
         "\n",
         "def build_symbol(df, dxy_df=None, sp500_df=None, gold_df=None, us10y_df=None):\n",
-        "    \"\"\"Build features + labels for one pair, optionally attaching cross-asset features.\"\"\"\n",
         "    df_work = df.copy()\n",
         "\n",
-        "    # Attach cross-asset features (or zeros if not provided)\n",
         "    if dxy_df is not None:\n",
         "        df_work = add_cross_asset_features(df_work, dxy_df, \"dxy\")\n",
         "    else:\n",
-        "        for col in DXY_COLS:\n",
-        "            df_work[col] = 0.0\n",
+        "        for col in DXY_COLS: df_work[col] = 0.0\n",
         "\n",
         "    if sp500_df is not None:\n",
         "        df_work = add_cross_asset_features(df_work, sp500_df, \"sp500\")\n",
         "    else:\n",
-        "        for col in [\"sp500_ret_1\", \"sp500_ret_4\", \"sp500_ret_24\", \"sp500_above_sma50\"]:\n",
-        "            df_work[col] = 0.0\n",
+        "        for col in [\"sp500_ret_1\",\"sp500_ret_4\",\"sp500_ret_24\",\"sp500_above_sma50\"]: df_work[col] = 0.0\n",
         "\n",
         "    if gold_df is not None:\n",
         "        df_work = add_cross_asset_features(df_work, gold_df, \"gold\")\n",
         "    else:\n",
-        "        for col in [\"gold_ret_1\", \"gold_ret_4\", \"gold_ret_24\", \"gold_above_sma50\"]:\n",
-        "            df_work[col] = 0.0\n",
+        "        for col in [\"gold_ret_1\",\"gold_ret_4\",\"gold_ret_24\",\"gold_above_sma50\"]: df_work[col] = 0.0\n",
         "\n",
         "    if us10y_df is not None:\n",
         "        df_work = add_cross_asset_features(df_work, us10y_df, \"us10y\")\n",
         "    else:\n",
-        "        for col in [\"us10y_ret_1\", \"us10y_ret_4\", \"us10y_ret_24\", \"us10y_above_sma50\"]:\n",
-        "            df_work[col] = 0.0\n",
+        "        for col in [\"us10y_ret_1\",\"us10y_ret_4\",\"us10y_ret_24\",\"us10y_above_sma50\"]: df_work[col] = 0.0\n",
+        "\n",
+        "    # Yield features (still computed but only 5 features are used for training)\n",
+        "    df_work = add_yield_features(df_work)\n",
         "\n",
         "    f = make_features(df_work)\n",
-        "    for col in DXY_COLS + CROSS_ASSET_COLS:\n",
+        "    for col in DXY_COLS + CROSS_ASSET_COLS + YIELD_COLS:\n",
         "        if col in df_work.columns:\n",
         "            f[col] = df_work[col].values\n",
         "\n",
@@ -215,22 +220,14 @@
         "    return f\n",
         "\n",
         "def split_by_time(n, train=0.70, val=0.15):\n",
-        "    \"\"\"Oldest -> train, middle -> validation, newest -> test (with a gap so nothing leaks).\"\"\"\n",
         "    gap = HORIZON + 1\n",
         "    a, b = int(n * train), int(n * (train + val))\n",
         "    return slice(0, a - gap), slice(a, b - gap), slice(b, n)\n",
         "\n",
-        "FEATURE_COLS = [c for c in make_features(\n",
-        "    pd.DataFrame({\"time\": pd.date_range(\"2024-01-01\", periods=200, freq=\"h\"),\n",
-        "                  \"open\": 1.0, \"high\": 1.0, \"low\": 1.0, \"close\": 1.0})).columns] + DXY_COLS + CROSS_ASSET_COLS\n",
-        "\n",
         "def predict_signal(df_recent, bundle):\n",
-        "    \"\"\"df_recent: last ~250 CLOSED candles (time, open, high, low, close).\n",
-        "    Aligns cross-asset features and returns (SIGNAL, confidence, probs).\"\"\"\n",
         "    d = df_recent.rename(columns=str.lower).copy()\n",
         "    d[\"time\"] = pd.to_datetime(d[\"time\"], utc=True)\n",
         "\n",
-        "    # Attach any cross-asset features the bundle expects\n",
         "    needed_prefixes = set()\n",
         "    for col in bundle[\"features\"]:\n",
         "        for prefix in (\"dxy\", \"sp500\", \"gold\", \"us10y\"):\n",
@@ -246,8 +243,9 @@
         "            for col in [c for c in bundle[\"features\"] if c.startswith(prefix + \"_\")]:\n",
         "                d[col] = 0.0\n",
         "\n",
+        "    d = add_yield_features(d)\n",
         "    row = make_features(d)\n",
-        "    for col in DXY_COLS + CROSS_ASSET_COLS:\n",
+        "    for col in DXY_COLS + CROSS_ASSET_COLS + YIELD_COLS:\n",
         "        if col in d.columns:\n",
         "            row[col] = d[col].values\n",
         "\n",
@@ -257,16 +255,36 @@
         "    return bundle[\"class_names\"][k].upper(), float(p[k]), p"
       ],
       "metadata": {
-        "id": "gLUdJVfDlGOq"
+        "id": "gY6Xzm-ezG4I"
       },
-      "execution_count": null,
+      "execution_count": 43,
       "outputs": []
     },
     {
       "cell_type": "code",
+      "execution_count": 35,
+      "metadata": {
+        "colab": {
+          "base_uri": "https://localhost:8080/"
+        },
+        "id": "ro6q3P-EkkUU",
+        "outputId": "a693f1c0-35d0-42d1-cfd9-e3e320b16640"
+      },
+      "outputs": [
+        {
+          "output_type": "stream",
+          "name": "stdout",
+          "text": [
+            "dxy: cached at /content/drive/MyDrive/dxy_daily.csv\n",
+            "sp500: cached at /content/drive/MyDrive/sp500_daily.csv\n",
+            "gold: cached at /content/drive/MyDrive/gold_daily.csv\n",
+            "us10y: cached at /content/drive/MyDrive/us10y_daily.csv\n"
+          ]
+        }
+      ],
       "source": [
         "# ============================================================\n",
-        "# CELL 2a — DOWNLOAD CROSS-ASSET DATA (DXY, S&P 500, GOLD, US10Y)\n",
+        "# CELL  — DOWNLOAD CROSS-ASSET DATA (DXY, S&P 500, GOLD, US10Y)\n",
         "# ============================================================\n",
         "!pip install -q yfinance\n",
         "import yfinance as yf\n",
@@ -299,45 +317,184 @@
         "    df = df.dropna()\n",
         "    df.to_csv(path, index=False)\n",
         "    print(f\"  saved {len(df)} rows: {df['time'].min()} → {df['time'].max()}\")"
+      ]
+    },
+    {
+      "cell_type": "markdown",
+      "metadata": {
+        "id": "cJCcuE7x7bfH"
+      },
+      "source": [
+        "BUILDING AND TEST DATA DEPLOYMET"
+      ]
+    },
+    {
+      "cell_type": "markdown",
+      "metadata": {
+        "id": "K9v1PZOq7Twi"
+      },
+      "source": [
+        "MODEL TRAINING (CONVOLUTIONAL NEURAL NETWORK)"
+      ]
+    },
+    {
+      "cell_type": "code",
+      "source": [
+        "# ============================================================\n",
+        "# CELL 2b — YIELD SPREAD FEATURES (FRED)\n",
+        "# US 2Y daily, German 2Y monthly (forward-filled).\n",
+        "# Adds: yield_spread, us_2y_change_1d, us_2y_zscore, yield_spread_z\n",
+        "# ============================================================\n",
+        "!pip install -q pandas_datareader\n",
+        "\n",
+        "YIELD_PATH = \"/content/drive/MyDrive/yield_2y.csv\"\n",
+        "\n",
+        "def load_yields():\n",
+        "    d = pd.read_csv(YIELD_PATH)\n",
+        "    d[\"time\"] = pd.to_datetime(d[\"time\"], utc=True)\n",
+        "    return d.sort_values(\"time\").reset_index(drop=True)\n",
+        "\n",
+        "YIELD_COLS = [\"yield_spread\", \"us_2y_change_1d\", \"us_2y_zscore\", \"yield_spread_z\"]\n",
+        "\n",
+        "def add_yield_features(df):\n",
+        "    \"\"\"\n",
+        "    Align yields to candles via merge_asof (backward, no lookahead).\n",
+        "    Compute 4 features:\n",
+        "      - yield_spread = us_2y - de_2y (rate differential)\n",
+        "      - us_2y_change_1d = daily change in US 2Y (pure US signal)\n",
+        "      - us_2y_zscore = US 2Y vs its 100-day rolling mean (normalized)\n",
+        "      - yield_spread_z = spread vs its 100-day rolling mean\n",
+        "    \"\"\"\n",
+        "    d = df.copy()\n",
+        "    d[\"time\"] = pd.to_datetime(d[\"time\"], utc=True)\n",
+        "    y = load_yields()\n",
+        "\n",
+        "    merged = pd.merge_asof(\n",
+        "        d.sort_values(\"time\"),\n",
+        "        y[[\"time\", \"us_2y\", \"de_2y\"]],\n",
+        "        on=\"time\",\n",
+        "        direction=\"backward\",\n",
+        "    )\n",
+        "\n",
+        "    merged[\"yield_spread\"] = merged[\"us_2y\"] - merged[\"de_2y\"]\n",
+        "    merged[\"us_2y_change_1d\"] = merged[\"us_2y\"].diff(1)\n",
+        "    merged[\"us_2y_zscore\"] = (\n",
+        "        (merged[\"us_2y\"] - merged[\"us_2y\"].rolling(100).mean())\n",
+        "        / merged[\"us_2y\"].rolling(100).std()\n",
+        "    )\n",
+        "    merged[\"yield_spread_z\"] = (\n",
+        "        (merged[\"yield_spread\"] - merged[\"yield_spread\"].rolling(100).mean())\n",
+        "        / merged[\"yield_spread\"].rolling(100).std()\n",
+        "    )\n",
+        "\n",
+        "    merged = merged.drop(columns=[\"us_2y\", \"de_2y\"], errors=\"ignore\")\n",
+        "    return merged\n",
+        "\n",
+        "# ---------- smoke test ----------\n",
+        "print(\"Testing yield alignment on EURUSD...\")\n",
+        "sample = load_symbol_csv(os.path.join(DATA_DIR, \"EURUSD_H1.csv\"))\n",
+        "sample_with_yields = add_yield_features(sample)\n",
+        "print(f\"Rows: {len(sample_with_yields)}\")\n",
+        "print(f\"Feature NaN counts (last 10 rows):\")\n",
+        "for col in YIELD_COLS:\n",
+        "    print(f\"  {col}: {sample_with_yields[col].tail(10).isna().sum()} NaN\")\n",
+        "print(f\"\\nLast 3 rows of yield features:\")\n",
+        "print(sample_with_yields[YIELD_COLS].tail(3).to_string())"
       ],
       "metadata": {
         "colab": {
           "base_uri": "https://localhost:8080/"
         },
-        "id": "ro6q3P-EkkUU",
-        "outputId": "d698671b-5329-446e-e2a8-1495f5f8c296"
+        "id": "3mEPQbjRuJHc",
+        "outputId": "7982f3cf-21e3-4bd5-94d5-b28217726089"
       },
-      "execution_count": null,
+      "execution_count": 36,
       "outputs": [
         {
           "output_type": "stream",
           "name": "stdout",
           "text": [
-            "dxy: cached at /content/drive/MyDrive/dxy_daily.csv\n",
-            "sp500: cached at /content/drive/MyDrive/sp500_daily.csv\n",
-            "gold: cached at /content/drive/MyDrive/gold_daily.csv\n",
-            "us10y: cached at /content/drive/MyDrive/us10y_daily.csv\n"
+            "Testing yield alignment on EURUSD...\n",
+            "Rows: 50000\n",
+            "Feature NaN counts (last 10 rows):\n",
+            "  yield_spread: 0 NaN\n",
+            "  us_2y_change_1d: 0 NaN\n",
+            "  us_2y_zscore: 0 NaN\n",
+            "  yield_spread_z: 0 NaN\n",
+            "\n",
+            "Last 3 rows of yield features:\n",
+            "       yield_spread  us_2y_change_1d  us_2y_zscore  yield_spread_z\n",
+            "49997      1.344091              0.0     -1.584865       -1.584865\n",
+            "49998      1.344091              0.0     -1.558846       -1.558846\n",
+            "49999      1.344091              0.0     -1.534469       -1.534469\n"
           ]
         }
       ]
     },
     {
-      "cell_type": "markdown",
+      "cell_type": "code",
       "source": [
-        "BUILDING AND TEST DATA DEPLOYMET"
+        "import pandas as pd\n",
+        "y = pd.read_csv(\"/content/drive/MyDrive/yield_2y.csv\")\n",
+        "y[\"time\"] = pd.to_datetime(y[\"time\"], utc=True)\n",
+        "\n",
+        "print(f\"Rows: {len(y)}\")\n",
+        "print(f\"Date range: {y['time'].min()} → {y['time'].max()}\")\n",
+        "print(f\"\\nColumns: {y.columns.tolist()}\")\n",
+        "print(f\"\\nFirst 5 rows:\")\n",
+        "print(y.head().to_string())\n",
+        "print(f\"\\nLast 5 rows:\")\n",
+        "print(y.tail().to_string())\n",
+        "\n",
+        "# Check the frequency of updates\n",
+        "y_sorted = y.sort_values(\"time\")\n",
+        "diffs = y_sorted[\"time\"].diff().dt.days.dropna()\n",
+        "print(f\"\\nUpdate frequency (days between rows):\")\n",
+        "print(diffs.value_counts().head(10))"
       ],
       "metadata": {
-        "id": "cJCcuE7x7bfH"
-      }
-    },
-    {
-      "cell_type": "markdown",
-      "source": [
-        "MODEL TRAINING (CONVOLUTIONAL NEURAL NETWORK)"
-      ],
-      "metadata": {
-        "id": "K9v1PZOq7Twi"
-      }
+        "colab": {
+          "base_uri": "https://localhost:8080/"
+        },
+        "id": "Vte6lXDEt5TA",
+        "outputId": "bd6f6f3b-bae9-4f66-dbe8-662f3f0ffb15"
+      },
+      "execution_count": 37,
+      "outputs": [
+        {
+          "output_type": "stream",
+          "name": "stdout",
+          "text": [
+            "Rows: 2351\n",
+            "Date range: 2018-01-02 00:00:00+00:00 → 2026-11-24 00:00:00+00:00\n",
+            "\n",
+            "Columns: ['time', 'us_2y', 'de_2y']\n",
+            "\n",
+            "First 5 rows:\n",
+            "                       time  us_2y     de_2y\n",
+            "0 2018-01-02 00:00:00+00:00   1.92  0.474545\n",
+            "1 2018-01-03 00:00:00+00:00   1.94  0.474545\n",
+            "2 2018-01-04 00:00:00+00:00   1.96  0.474545\n",
+            "3 2018-01-05 00:00:00+00:00   1.96  0.474545\n",
+            "4 2018-01-08 00:00:00+00:00   1.96  0.474545\n",
+            "\n",
+            "Last 5 rows:\n",
+            "                          time  us_2y     de_2y\n",
+            "2346 2026-11-18 00:00:00+00:00   4.80  3.415909\n",
+            "2347 2026-11-19 00:00:00+00:00   4.76  3.415909\n",
+            "2348 2026-11-20 00:00:00+00:00   4.63  3.415909\n",
+            "2349 2026-11-23 00:00:00+00:00   4.63  3.415909\n",
+            "2350 2026-11-24 00:00:00+00:00   4.63  3.415909\n",
+            "\n",
+            "Update frequency (days between rows):\n",
+            "time\n",
+            "1.0    1886\n",
+            "3.0     434\n",
+            "2.0      30\n",
+            "Name: count, dtype: int64\n"
+          ]
+        }
+      ]
     },
     {
       "cell_type": "code",
@@ -354,10 +511,8 @@
         "\n",
         "parts = {\"tr\": [], \"va\": [], \"te\": []}\n",
         "for fpath in files:\n",
-        "    data = build_symbol(\n",
-        "        load_symbol_csv(fpath),\n",
-        "        dxy_df=dxy_df, sp500_df=sp500_df, gold_df=gold_df, us10y_df=us10y_df,\n",
-        "    )\n",
+        "    data = build_symbol(load_symbol_csv(fpath), dxy_df=dxy_df, sp500_df=sp500_df,\n",
+        "                        gold_df=gold_df, us10y_df=us10y_df)\n",
         "    s_tr, s_va, s_te = split_by_time(len(data))\n",
         "    parts[\"tr\"].append(data.iloc[s_tr])\n",
         "    parts[\"va\"].append(data.iloc[s_va])\n",
@@ -378,49 +533,49 @@
         "colab": {
           "base_uri": "https://localhost:8080/"
         },
-        "id": "yaPmXb6lliuQ",
-        "outputId": "8302ae76-566f-4179-b359-09cbaf968812"
+        "id": "y9QsGc0qzdYt",
+        "outputId": "0b1709ac-4427-4093-e7ea-e2f489385aa6"
       },
-      "execution_count": null,
+      "execution_count": 44,
       "outputs": [
         {
           "output_type": "stream",
           "name": "stdout",
           "text": [
             "DXY: 2236 | S&P: 2485 | Gold: 2487 | US10Y: 2485\n",
-            "AUDUSD_H1.csv: 49875 rows\n",
-            "EURUSD_H1.csv: 49875 rows\n",
-            "GBPUSD_H1.csv: 49875 rows\n",
-            "USDCAD_H1.csv: 49875 rows\n",
-            "USDJPY_H1.csv: 49875 rows\n",
-            "train n=174495  buy=57376  hold=59267  sell=57852\n",
-            "val   n= 37340  buy=12450  hold=12561  sell=12329\n",
-            "test  n= 37410  buy=12004  hold=12777  sell=12629\n",
-            "features used: 34\n"
+            "AUDUSD_H1.csv: 49293 rows\n",
+            "EURUSD_H1.csv: 49293 rows\n",
+            "GBPUSD_H1.csv: 49293 rows\n",
+            "USDCAD_H1.csv: 49293 rows\n",
+            "USDJPY_H1.csv: 49293 rows\n",
+            "train n=172460  buy=56597  hold=58649  sell=57214\n",
+            "val   n= 36905  buy=12325  hold=12382  sell=12198\n",
+            "test  n= 36970  buy=11835  hold=12641  sell=12494\n",
+            "features used: 5\n"
           ]
         }
       ]
     },
     {
       "cell_type": "code",
+      "execution_count": 46,
       "metadata": {
         "colab": {
           "base_uri": "https://localhost:8080/"
         },
         "id": "DYcOGLIl1CXF",
-        "outputId": "64fc694e-a87d-4fea-c92c-72b619a1c12d"
+        "outputId": "0b6b756a-3412-46b8-c922-2bdb719981a9"
       },
-      "execution_count": null,
       "outputs": [
         {
           "output_type": "stream",
           "name": "stdout",
           "text": [
-            "max_iter=  50   validation log-loss = 1.0060   (lower is better; guessing = 1.0986)\n",
-            "max_iter= 100   validation log-loss = 1.0060   (lower is better; guessing = 1.0986)\n",
-            "max_iter= 200   validation log-loss = 1.0081   (lower is better; guessing = 1.0986)\n",
-            "max_iter= 400   validation log-loss = 1.0125   (lower is better; guessing = 1.0986)\n",
-            "kept the model with log-loss 1.006\n"
+            "max_iter=  50   validation log-loss = 1.0107   (lower is better; guessing = 1.0986)\n",
+            "max_iter= 100   validation log-loss = 1.0114   (lower is better; guessing = 1.0986)\n",
+            "max_iter= 200   validation log-loss = 1.0126   (lower is better; guessing = 1.0986)\n",
+            "max_iter= 400   validation log-loss = 1.0127   (lower is better; guessing = 1.0986)\n",
+            "kept the model with log-loss 1.0107\n"
           ]
         }
       ],
@@ -445,96 +600,130 @@
     {
       "cell_type": "code",
       "source": [
-        "print(\"DXY time range:\", dxy_df[\"time\"].min(), \"→\", dxy_df[\"time\"].max())\n",
-        "print(\"DXY rows:\", len(dxy_df))\n",
-        "print(\"DXY sample times:\", dxy_df[\"time\"].head(3).tolist())\n",
-        "print(\"FX time range:\", df_raw[\"time\"].min(), \"→\", df_raw[\"time\"].max())\n",
-        "print(\"FX sample times:\", df_raw[\"time\"].head(3).tolist())\n",
+        "# After training with current 34 features\n",
+        "from sklearn.inspection import permutation_importance\n",
         "\n",
-        "# Check overlap\n",
-        "print(\"\\nDXY rows before 2019-01-01:\", (dxy_df[\"time\"] < \"2019-01-01\").sum())\n",
-        "print(\"DXY rows after 2026-01-01:\", (dxy_df[\"time\"] > \"2026-01-01\").sum())"
+        "# Sample for speed\n",
+        "sample_idx = np.random.default_rng(0).choice(len(Xva), size=min(5000, len(Xva)), replace=False)\n",
+        "X_sample = Xva.iloc[sample_idx]\n",
+        "y_sample = yva[sample_idx]\n",
+        "\n",
+        "pi = permutation_importance(model, X_sample, y_sample, n_repeats=5, random_state=0, scoring=\"neg_log_loss\")\n",
+        "\n",
+        "# Sort by importance\n",
+        "feat_importance = sorted(zip(FEATURE_COLS, pi.importances_mean), key=lambda x: -abs(x[1]))\n",
+        "print(f\"{'feature':20s} {'importance':>12}\")\n",
+        "for f, imp in feat_importance:\n",
+        "    print(f\"{f:20s} {imp:+12.5f}\")"
       ],
       "metadata": {
         "colab": {
           "base_uri": "https://localhost:8080/"
         },
-        "id": "FZE-5df8jPDa",
-        "outputId": "d8c55466-67ad-48d2-acc9-9220df9c95e3"
+        "id": "SRt5TCDnyH02",
+        "outputId": "16b30206-0708-4f0e-bf56-b6732bacf97d"
       },
-      "execution_count": null,
+      "execution_count": 41,
       "outputs": [
         {
           "output_type": "stream",
           "name": "stdout",
           "text": [
-            "DXY time range: 2018-01-03 00:00:00+00:00 → 2026-11-20 00:00:00+00:00\n",
-            "DXY rows: 2236\n",
-            "DXY sample times: [Timestamp('2018-01-03 00:00:00+0000', tz='UTC'), Timestamp('2018-01-04 00:00:00+0000', tz='UTC'), Timestamp('2018-01-05 00:00:00+0000', tz='UTC')]\n",
-            "FX time range: 2018-11-01 11:00:00+00:00 → 2026-11-19 13:00:00+00:00\n",
-            "FX sample times: [Timestamp('2018-11-01 11:00:00+0000', tz='UTC'), Timestamp('2018-11-01 12:00:00+0000', tz='UTC'), Timestamp('2018-11-01 13:00:00+0000', tz='UTC')]\n",
-            "\n",
-            "DXY rows before 2019-01-01: 250\n",
-            "DXY rows after 2026-01-01: 224\n"
+            "feature                importance\n",
+            "vol_regime               +0.05394\n",
+            "hour_sin                 +0.04249\n",
+            "hour_cos                 +0.02952\n",
+            "range_pos                +0.01162\n",
+            "atr_pct                  +0.00243\n",
+            "dow                      +0.00233\n",
+            "sp500_ret_24             +0.00158\n",
+            "us_2y_zscore             +0.00152\n",
+            "rsi                      +0.00133\n",
+            "dist_sma20               +0.00097\n",
+            "dxy_ret_24               +0.00066\n",
+            "us10y_ret_24             +0.00057\n",
+            "macd_hist                +0.00039\n",
+            "ret_24                   +0.00039\n",
+            "ret_1                    +0.00038\n",
+            "gold_ret_24              +0.00022\n",
+            "dist_sma50               +0.00020\n",
+            "gold_above_sma50         +0.00012\n",
+            "ret_6                    +0.00011\n",
+            "yield_spread             +0.00010\n",
+            "sp500_above_sma50        +0.00005\n",
+            "us10y_above_sma50        +0.00002\n",
+            "ret_3                    +0.00002\n",
+            "dxy_ret_4                +0.00001\n",
+            "body                     +0.00001\n",
+            "lower_wick               -0.00001\n",
+            "yield_spread_z           +0.00000\n",
+            "sp500_ret_4              +0.00000\n",
+            "ret_12                   -0.00000\n",
+            "dxy_above_sma50          -0.00000\n",
+            "upper_wick               +0.00000\n",
+            "dxy_ret_1                +0.00000\n",
+            "sp500_ret_1              +0.00000\n",
+            "gold_ret_1               +0.00000\n",
+            "gold_ret_4               +0.00000\n",
+            "us10y_ret_1              +0.00000\n",
+            "us10y_ret_4              +0.00000\n",
+            "us_2y_change_1d          +0.00000\n"
           ]
         }
       ]
     },
     {
       "cell_type": "markdown",
-      "source": [
-        "VERDICTING (READING ON UNSEEN DATA)"
-      ],
       "metadata": {
         "id": "B4EgFsUF7Ijb"
-      }
+      },
+      "source": [
+        "VERDICTING (READING ON UNSEEN DATA)"
+      ]
     },
     {
       "cell_type": "code",
+      "execution_count": 47,
       "metadata": {
         "colab": {
           "base_uri": "https://localhost:8080/"
         },
         "id": "Ma0J-Q1p1CXH",
-        "outputId": "1db8465f-1f63-4214-f2c7-ce55ea9a0128"
+        "outputId": "e4b5e060-7920-4e50-980f-cb7feb0e1678"
       },
-      "execution_count": null,
       "outputs": [
         {
           "output_type": "stream",
           "name": "stdout",
           "text": [
-            "test accuracy: 0.470   | always-majority-class baseline: 0.342\n",
+            "test accuracy: 0.466   | always-majority-class baseline: 0.342\n",
             "confusion matrix (rows = truth, cols = predicted; order buy/hold/sell):\n",
-            "[[4411 3541 4052]\n",
-            " [2040 8778 1959]\n",
-            " [4434 3794 4401]]\n",
+            "[[3334 3405 5096]\n",
+            " [1758 8525 2358]\n",
+            " [3380 3743 5371]]\n",
             "\n",
-            "blind buy-every-bar: -0.017    blind sell-every-bar: +0.017\n",
+            "blind buy-every-bar: -0.018    blind sell-every-bar: +0.018\n",
             "expect = average result per signal (+1 win, -1 loss, 0 timeout).  luck+- = how far luck alone could push it.\n",
             " thr  side      n  right%  wrong%   expect   blind  luck+-  after cost\n",
-            "0.40   buy   7646   42.6%   43.3%   -0.006  -0.017   0.073      -0.056\n",
-            "0.40  sell   7853   43.9%   40.9%   +0.030  +0.017   0.072      -0.020\n",
-            "0.45   buy   3671   44.6%   46.4%   -0.019  -0.017   0.109      -0.069\n",
-            "0.45  sell   3969   46.4%   43.3%   +0.031  +0.017   0.104      -0.019\n",
-            "0.50   buy    271   45.4%   46.5%   -0.011  -0.017   0.403      -0.061\n",
-            "0.50  sell    157   39.5%   35.0%   +0.045  +0.017   0.477      -0.005\n",
-            "0.55   buy      4   75.0%   25.0%   +0.500  -0.017   1.732      +0.450\n",
-            "0.55  sell      4    0.0%   75.0%   -0.750  +0.017   0.866      -0.800\n",
+            "0.40   buy   5976   40.8%   42.1%   -0.012  -0.018   0.082      -0.062\n",
+            "0.40  sell  10382   43.2%   41.5%   +0.017  +0.018   0.063      -0.033\n",
+            "0.45   buy   2140   42.1%   46.4%   -0.042  -0.018   0.141      -0.092\n",
+            "0.45  sell   5402   44.9%   44.8%   +0.001  +0.018   0.089      -0.049\n",
+            "0.50   buy     33   30.3%   60.6%   -0.303  -0.018   1.090      -0.353\n",
+            "0.50  sell    159   39.0%   42.1%   -0.031  +0.018   0.495      -0.081\n",
+            "0.55   buy      0\n",
+            "0.55  sell     23   43.5%   43.5%   +0.000  +0.018   1.347      -0.050\n",
             "0.60   buy      0\n",
-            "0.60  sell      1    0.0%  100.0%   -1.000  +0.017   0.000      -1.050\n",
+            "0.60  sell      4   50.0%   50.0%   +0.000  +0.018   2.000      -0.050\n",
             "\n",
             "VERDICT: no reliable edge found (nothing beats the blind baseline + luck + costs with 500+ signals)\n",
             "\n",
             "Which indicators mattered most (bigger = more useful):\n",
-            "  vol_regime   +0.05834\n",
-            "  hour_sin     +0.04355\n",
-            "  hour_cos     +0.03073\n",
-            "  range_pos    +0.01083\n",
-            "  atr_pct      +0.00378\n",
-            "  dow          +0.00297\n",
-            "  rsi          +0.00162\n",
-            "  dxy_ret_24   +0.00116\n"
+            "  vol_regime   +0.04670\n",
+            "  hour_sin     +0.04453\n",
+            "  hour_cos     +0.03356\n",
+            "  atr_pct      +0.00431\n",
+            "  range_pos    +0.00056\n"
           ]
         }
       ],
@@ -582,23 +771,23 @@
     },
     {
       "cell_type": "markdown",
-      "source": [
-        "MODEL SAVING\n"
-      ],
       "metadata": {
         "id": "vfkUlogQ6-Na"
-      }
+      },
+      "source": [
+        "MODEL SAVING\n"
+      ]
     },
     {
       "cell_type": "code",
+      "execution_count": 48,
       "metadata": {
         "colab": {
           "base_uri": "https://localhost:8080/"
         },
         "id": "SHujTcKD1CXJ",
-        "outputId": "b4827e41-a8be-4dc9-cb65-9a97021e51a6"
+        "outputId": "116a3995-9702-435e-deaf-03f34b77047a"
       },
-      "execution_count": null,
       "outputs": [
         {
           "output_type": "stream",
@@ -617,86 +806,74 @@
     },
     {
       "cell_type": "markdown",
-      "source": [
-        "Bot Setting and llm integration\n"
-      ],
       "metadata": {
         "id": "sWsx5tZR6233"
-      }
+      },
+      "source": [
+        "Bot Setting and llm integration\n"
+      ]
     },
     {
       "cell_type": "code",
-      "metadata": {
-        "colab": {
-          "base_uri": "https://localhost:8080/"
-        },
-        "id": "l5G087Of1CXL",
-        "outputId": "f82d2a5c-92f6-4d02-8e1b-d3da5ef33cef"
-      },
-      "execution_count": null,
-      "outputs": [
-        {
-          "output_type": "stream",
-          "name": "stdout",
-          "text": [
-            "Groq API key: ··········\n",
-            "Gemini API key: ··········\n",
-            "Telegram bot token: ··········\n",
-            "Telegram chat id: ··········\n",
-            "model loaded; features: 34\n"
-          ]
-        }
-      ],
       "source": [
-        "# CELL 7 - BOT SETTINGS, KEYS, LOAD THE SAVED MODEL\n",
-        "# If the session restarted: run Cells 1 and 2 first, then this cell (no retraining needed).\n",
+        "# CELL 7 — SETTINGS, KEYS, LOAD MODEL\n",
         "!pip install -q groq google-genai\n",
         "\n",
-        "missing = [n for n in ('joblib', 'MODEL_PATH', 'load_symbol_csv', 'make_features', 'predict_signal') if n not in globals()]\n",
-        "assert not missing, f'Run Cells 1 and 2 first. Missing: {missing}'\n",
-        "\n",
-        "import re, time, requests\n",
-        "from getpass import getpass\n",
         "from groq import Groq\n",
         "from google import genai\n",
         "from google.genai import types\n",
+        "from getpass import getpass\n",
+        "import re, time, requests\n",
         "\n",
-        "# ---- the only numbers you should need to change ----\n",
-        "MIN_CONFIDENCE = 0.45          # model must be at least this sure\n",
-        "MIN_MARGIN     = 0.10          # top choice must beat the runner-up by at least this much\n",
-        "USE_LLM_VETO   = True          # asking  Groq / Gemini to approve the trade\n",
+        "ASSETS = {\n",
+        "    \"dxy\":   (\"DX-Y.NYB\", \"/content/drive/MyDrive/dxy_daily.csv\"),\n",
+        "    \"sp500\": (\"^GSPC\",    \"/content/drive/MyDrive/sp500_daily.csv\"),\n",
+        "    \"gold\":  (\"GC=F\",     \"/content/drive/MyDrive/gold_daily.csv\"),\n",
+        "    \"us10y\": (\"^TNX\",     \"/content/drive/MyDrive/us10y_daily.csv\"),\n",
+        "}\n",
+        "\n",
+        "MIN_CONFIDENCE = 0.30\n",
+        "MIN_MARGIN     = 0.02\n",
+        "USE_LLM_VETO   = False\n",
         "SEND_TELEGRAM  = True\n",
         "GROQ_MODEL     = \"openai/gpt-oss-120b\"\n",
         "GEMINI_MODEL   = \"gemini-3.5-flash-lite\"\n",
         "\n",
-        "# ---- keys (asked once; skipped if the name already exists in this session) ----\n",
         "if \"GROQ_API_KEY\" not in globals():    GROQ_API_KEY    = getpass(\"Groq API key: \").strip()\n",
         "if \"GEMINI_API_KEY\" not in globals():  GEMINI_API_KEY  = getpass(\"Gemini API key: \").strip()\n",
         "if \"TELEGRAM_TOKEN\" not in globals():  TELEGRAM_TOKEN  = getpass(\"Telegram bot token: \").strip()\n",
         "if \"CHAT_ID\" not in globals():         CHAT_ID         = getpass(\"Telegram chat id: \").strip()\n",
         "\n",
-        "groq_client   = Groq(api_key=GROQ_API_KEY)          # Make sure that nothing will crush with a new client\n",
+        "groq_client   = Groq(api_key=GROQ_API_KEY)\n",
         "gemini_client = genai.Client(api_key=GEMINI_API_KEY)\n",
         "\n",
-        "bundle = joblib.load(MODEL_PATH)                    #Loading and using the model saved\n",
+        "bundle = joblib.load(MODEL_PATH)\n",
         "print(\"model loaded; features:\", len(bundle[\"features\"]))"
+      ],
+      "metadata": {
+        "colab": {
+          "base_uri": "https://localhost:8080/"
+        },
+        "id": "YpxKb9lTz5gA",
+        "outputId": "d026bf95-7c48-44a2-aae1-790e69b967fc"
+      },
+      "execution_count": 45,
+      "outputs": [
+        {
+          "output_type": "stream",
+          "name": "stdout",
+          "text": [
+            "model loaded; features: 34\n"
+          ]
+        }
       ]
     },
     {
-      "cell_type": "markdown",
-      "source": [
-        "INTEGRATING THE LLM APIs (GROQ AND GEMINI)"
-      ],
-      "metadata": {
-        "id": "Oht9lgC88vzW"
-      }
-    },
-    {
       "cell_type": "code",
+      "execution_count": 49,
       "metadata": {
         "id": "v0CZwSVg1CXN"
       },
-      "execution_count": null,
       "outputs": [],
       "source": [
         "# CELL 8 - LLM CHECK (Groq first, Gemini as backup). Any problem = veto, never a trade.\n",
@@ -759,19 +936,19 @@
     },
     {
       "cell_type": "markdown",
-      "source": [
-        "DECISIONING AND TELEGRAM INTEGRATION\n"
-      ],
       "metadata": {
         "id": "jakQb_J98h8k"
-      }
+      },
+      "source": [
+        "DECISIONING AND TELEGRAM INTEGRATION\n"
+      ]
     },
     {
       "cell_type": "code",
+      "execution_count": 50,
       "metadata": {
         "id": "hOANwfDd1CXP"
       },
-      "execution_count": null,
       "outputs": [],
       "source": [
         "# CELL 9 - DECISION RULES + TELEGRAM\n",
@@ -808,22 +985,39 @@
     },
     {
       "cell_type": "markdown",
-      "source": [],
       "metadata": {
         "id": "IYg9sqHt8Zvm"
-      }
+      },
+      "source": []
     },
     {
       "cell_type": "markdown",
-      "source": [
-        "TESTING THE LLM AND SENDING THE SIGNAL TO TELEGRAM"
-      ],
       "metadata": {
         "id": "qnlrlsbt8P0X"
-      }
+      },
+      "source": [
+        "TESTING THE LLM AND SENDING THE SIGNAL TO TELEGRAM"
+      ]
     },
     {
       "cell_type": "code",
+      "execution_count": 51,
+      "metadata": {
+        "colab": {
+          "base_uri": "https://localhost:8080/"
+        },
+        "id": "Ze75KX1npEQI",
+        "outputId": "e20a09b3-02e5-4e02-bb90-f6e6df44c730"
+      },
+      "outputs": [
+        {
+          "output_type": "stream",
+          "name": "stdout",
+          "text": [
+            "Saved model v3 test summary\n"
+          ]
+        }
+      ],
       "source": [
         "# Save all the model's test evidence to Drive\n",
         "with open(\"/content/drive/MyDrive/model_v3_test_summary.txt\", \"w\") as f:\n",
@@ -842,38 +1036,42 @@
         "    f.write(f\"AUDUSD truth: buy 32%, hold 32%, sell 35%\\n\")\n",
         "    f.write(f\"Selectivity: 8.2% signal rate at thr=0.45\\n\")\n",
         "print(\"Saved model v3 test summary\")"
-      ],
+      ]
+    },
+    {
+      "cell_type": "code",
+      "execution_count": 52,
+      "metadata": {
+        "id": "qXCMPbj3uVlT"
+      },
+      "outputs": [],
+      "source": [
+        "pip install -q trafilatura feedparser\n"
+      ]
+    },
+    {
+      "cell_type": "code",
+      "execution_count": 53,
       "metadata": {
         "colab": {
           "base_uri": "https://localhost:8080/"
         },
-        "id": "Ze75KX1npEQI",
-        "outputId": "86f121ec-e80b-49e9-d969-292869eb78c8"
+        "id": "ZWqWby9U-plZ",
+        "outputId": "a83ee290-d055-4e09-dcfd-8e9ba4829205"
       },
-      "execution_count": null,
       "outputs": [
         {
           "output_type": "stream",
           "name": "stdout",
           "text": [
-            "Saved model v3 test summary\n"
+            "✅ Cell 12 ready\n",
+            "   RSS feeds: 1 (full)\n",
+            "   LLM model: openai/gpt-oss-20b (Groq free tier)\n",
+            "   News windows: ['sentiment_1h', 'sentiment_4h', 'sentiment_24h']\n",
+            "   Impact map keys: ['LOW', 'MEDIUM', 'HIGH']\n"
           ]
         }
-      ]
-    },
-    {
-      "cell_type": "code",
-      "source": [
-        "pip install -q trafilatura feedparser\n"
       ],
-      "metadata": {
-        "id": "qXCMPbj3uVlT"
-      },
-      "execution_count": null,
-      "outputs": []
-    },
-    {
-      "cell_type": "code",
       "source": [
         "# ============================================================\n",
         "# CELL 12 — NEWS CONFIG + LLM CLIENT (Groq / Llama 3.1 8B)\n",
@@ -928,42 +1126,79 @@
         "print(f\"   LLM model: {NEWS_LLM_MODEL} (Groq free tier)\")\n",
         "print(f\"   News windows: {list(NEWS_WINDOWS.keys())}\")\n",
         "print(f\"   Impact map keys: {list(NEWS_IMPACT_MAP.keys())}\")"
-      ],
-      "metadata": {
-        "colab": {
-          "base_uri": "https://localhost:8080/"
-        },
-        "id": "ZWqWby9U-plZ",
-        "outputId": "459d3367-c643-4496-e767-6297cc5b08e6"
-      },
-      "execution_count": null,
-      "outputs": [
-        {
-          "output_type": "stream",
-          "name": "stdout",
-          "text": [
-            "✅ Cell 12 ready\n",
-            "   RSS feeds: 1 (full)\n",
-            "   LLM model: openai/gpt-oss-20b (Groq free tier)\n",
-            "   News windows: ['sentiment_1h', 'sentiment_4h', 'sentiment_24h']\n",
-            "   Impact map keys: ['LOW', 'MEDIUM', 'HIGH']\n"
-          ]
-        }
       ]
     },
     {
       "cell_type": "code",
-      "source": [
-        "!pip install -q 'urllib3>=2.8.0'"
-      ],
+      "execution_count": 13,
       "metadata": {
         "id": "yyV3vZ8FtbuB"
       },
-      "execution_count": null,
-      "outputs": []
+      "outputs": [],
+      "source": [
+        "!pip install -q 'urllib3>=2.8.0'"
+      ]
     },
     {
       "cell_type": "code",
+      "execution_count": null,
+      "metadata": {
+        "colab": {
+          "base_uri": "https://localhost:8080/"
+        },
+        "id": "pBnH5M4ZsUFf",
+        "outputId": "56d4f97c-299b-4446-8202-a71c400382f9"
+      },
+      "outputs": [
+        {
+          "name": "stdout",
+          "output_type": "stream",
+          "text": [
+            "Fetching forexlive ...\n"
+          ]
+        },
+        {
+          "name": "stderr",
+          "output_type": "stream",
+          "text": [
+            "ERROR:trafilatura.downloads:download error: https://investinglive.com/news/australia-flash-pmi-sinks-to-46-1-as-private-sector-shrinks-at-fastest-pace-in-5-years/ Retry.__init__() got an unexpected keyword argument 'retry_after_max'\n",
+            "ERROR:trafilatura.downloads:download error: https://investinglive.com/news/new-zealand-retail-volumes-jump-2-2-in-q3-more-than-four-times-the-expected-pace/ Retry.__init__() got an unexpected keyword argument 'retry_after_max'\n",
+            "ERROR:trafilatura.downloads:download error: https://investinglive.com/news/economic-and-event-calendar-in-asia-23-november-2026-japanese-markets-are-closed-today/ Retry.__init__() got an unexpected keyword argument 'retry_after_max'\n",
+            "ERROR:trafilatura.downloads:download error: https://investinglive.com/news/investinglive-americas-fx-news-wrap-20-nov-stocks-get-hammered-as-nasdaq-plunges-5-28/ Retry.__init__() got an unexpected keyword argument 'retry_after_max'\n",
+            "ERROR:trafilatura.downloads:download error: https://investinglive.com/news/trump-weighs-renewed-strikes-on-iran-as-military-warns-of-strain-ft/ Retry.__init__() got an unexpected keyword argument 'retry_after_max'\n",
+            "ERROR:trafilatura.downloads:download error: https://investinglive.com/news/european-stocks-end-a-bruising-week-german-dax-falls-7-29/ Retry.__init__() got an unexpected keyword argument 'retry_after_max'\n",
+            "ERROR:trafilatura.downloads:download error: https://investinglive.com/news/trump-secured-two-new-trade-deals-10-others-coming-very-soon/ Retry.__init__() got an unexpected keyword argument 'retry_after_max'\n",
+            "ERROR:trafilatura.downloads:download error: https://investinglive.com/news/bessent-says-trump-and-xi-saw-robust-discussion-on-trade-policy-ai/ Retry.__init__() got an unexpected keyword argument 'retry_after_max'\n",
+            "ERROR:trafilatura.downloads:download error: https://investinglive.com/news/university-of-michigan-consumer-sentiment-51-5-versus-51-5-estimate/ Retry.__init__() got an unexpected keyword argument 'retry_after_max'\n",
+            "ERROR:trafilatura.downloads:download error: https://investinglive.com/news/greer-says-us-china-trade-truce-extension-hinges-on-rare-earths/ Retry.__init__() got an unexpected keyword argument 'retry_after_max'\n",
+            "ERROR:trafilatura.downloads:download error: https://investinglive.com/news/canada-retail-sales-comes-in-stronger-at-0-8-vs-0-7-estimate-core-up-1-0-vs-0-7-estimate/ Retry.__init__() got an unexpected keyword argument 'retry_after_max'\n",
+            "ERROR:trafilatura.downloads:download error: https://investinglive.com/news/investinglive-european-news-wrap-stock-markets-remain-under-pressure-bonds-rally-on-slowdown-expectations/ Retry.__init__() got an unexpected keyword argument 'retry_after_max'\n",
+            "ERROR:trafilatura.downloads:download error: https://investinglive.com/news/what-are-the-main-events-for-today-90/ Retry.__init__() got an unexpected keyword argument 'retry_after_max'\n",
+            "ERROR:trafilatura.downloads:download error: https://investinglive.com/news/uk-october-retail-sales-0-7-vs-0-0-m-m-expected/ Retry.__init__() got an unexpected keyword argument 'retry_after_max'\n",
+            "ERROR:trafilatura.downloads:download error: https://investinglive.com/news/investinglive-asia-pacific-market-news-red-friday-as-asia-s-ai-trade-unravels/ Retry.__init__() got an unexpected keyword argument 'retry_after_max'\n",
+            "ERROR:trafilatura.downloads:download error: https://investinglive.com/news/us-envoys-float-nato-membership-for-ukraine-in-exchange-for-donbas-wsj-reports/ Retry.__init__() got an unexpected keyword argument 'retry_after_max'\n",
+            "ERROR:trafilatura.downloads:download error: https://investinglive.com/news/us-approved-nearly-900-000-nvidia-and-amd-ai-chips-for-china-raises-more-questions-than-answers/ Retry.__init__() got an unexpected keyword argument 'retry_after_max'\n",
+            "ERROR:trafilatura.downloads:download error: https://investinglive.com/news/japan-inflation-picks-up-but-misses-forecasts-as-core-core-slows-to-2-2/ Retry.__init__() got an unexpected keyword argument 'retry_after_max'\n",
+            "ERROR:trafilatura.downloads:download error: https://investinglive.com/news/investinglive-americas-fx-news-wrap-19-nov-inflation-worries-sink-stocks/ Retry.__init__() got an unexpected keyword argument 'retry_after_max'\n",
+            "ERROR:trafilatura.downloads:download error: https://investinglive.com/news/canada-seeks-interim-u-s-tariff-deal-by-year-end-cbc-reports/ Retry.__init__() got an unexpected keyword argument 'retry_after_max'\n",
+            "ERROR:trafilatura.downloads:download error: https://investinglive.com/news/trump-weighs-another-strike-on-iran-as-hormuz-shipping-risks-mount-returns-to-washington-after-overseas-trip/ Retry.__init__() got an unexpected keyword argument 'retry_after_max'\n",
+            "ERROR:trafilatura.downloads:download error: https://investinglive.com/news/poland-s-tusk-it-doesn-t-look-probable-that-russia-will-be-ready-to-negotiate-peace-before-spring/ Retry.__init__() got an unexpected keyword argument 'retry_after_max'\n",
+            "ERROR:trafilatura.downloads:download error: https://investinglive.com/news/canada-october-producer-price-index-12-6-vs-14-5-y-y-prior/ Retry.__init__() got an unexpected keyword argument 'retry_after_max'\n",
+            "ERROR:trafilatura.downloads:download error: https://investinglive.com/news/us-initial-jobless-claims-203k-vs-197k-estimate/ Retry.__init__() got an unexpected keyword argument 'retry_after_max'\n",
+            "ERROR:trafilatura.downloads:download error: https://investinglive.com/news/us-november-philly-fed-vs-20-0-expected/ Retry.__init__() got an unexpected keyword argument 'retry_after_max'\n"
+          ]
+        },
+        {
+          "name": "stdout",
+          "output_type": "stream",
+          "text": [
+            "  25 entries\n",
+            "\n",
+            "✅ Cell 13 done: 0 articles (deduped, body > 100 chars)\n",
+            "⚠️  No articles fetched. Check RSS_FEEDS in Cell 12 and errors above.\n"
+          ]
+        }
+      ],
       "source": [
         "# ============================================================\n",
         "# CELL 13 — RSS FETCH + TRAFILATURA EXTRACT\n",
@@ -1029,68 +1264,72 @@
         "    print(news_df[[\"published_at_utc\", \"source\", \"title\"]].head(5).to_string())\n",
         "else:\n",
         "    print(\"⚠️  No articles fetched. Check RSS_FEEDS in Cell 12 and errors above.\")"
+      ]
+    },
+    {
+      "cell_type": "code",
+      "source": [
+        "!pip install -q feedparser"
       ],
+      "metadata": {
+        "id": "x9P0K4n5fkQ3"
+      },
+      "execution_count": null,
+      "outputs": []
+    },
+    {
+      "cell_type": "code",
+      "execution_count": null,
       "metadata": {
         "colab": {
           "base_uri": "https://localhost:8080/"
         },
-        "id": "pBnH5M4ZsUFf",
-        "outputId": "382152cf-7872-45c3-fc22-12598bdf6ade"
+        "id": "r4liwTuxG14z",
+        "outputId": "4cba0cc5-12da-4ffb-aa9c-18dbab210087"
       },
-      "execution_count": null,
       "outputs": [
         {
           "output_type": "stream",
           "name": "stdout",
           "text": [
-            "Fetching forexlive ...\n"
-          ]
-        },
-        {
-          "output_type": "stream",
-          "name": "stderr",
-          "text": [
-            "ERROR:trafilatura.downloads:download error: https://investinglive.com/news/investinglive-americas-fx-news-wrap-20-nov-stocks-get-hammered-as-nasdaq-plunges-5-28/ Retry.__init__() got an unexpected keyword argument 'retry_after_max'\n",
-            "ERROR:trafilatura.downloads:download error: https://investinglive.com/news/trump-weighs-renewed-strikes-on-iran-as-military-warns-of-strain-ft/ Retry.__init__() got an unexpected keyword argument 'retry_after_max'\n",
-            "ERROR:trafilatura.downloads:download error: https://investinglive.com/news/european-stocks-end-a-bruising-week-german-dax-falls-7-29/ Retry.__init__() got an unexpected keyword argument 'retry_after_max'\n",
-            "ERROR:trafilatura.downloads:download error: https://investinglive.com/news/trump-secured-two-new-trade-deals-10-others-coming-very-soon/ Retry.__init__() got an unexpected keyword argument 'retry_after_max'\n",
-            "ERROR:trafilatura.downloads:download error: https://investinglive.com/news/bessent-says-trump-and-xi-saw-robust-discussion-on-trade-policy-ai/ Retry.__init__() got an unexpected keyword argument 'retry_after_max'\n",
-            "ERROR:trafilatura.downloads:download error: https://investinglive.com/news/university-of-michigan-consumer-sentiment-51-5-versus-51-5-estimate/ Retry.__init__() got an unexpected keyword argument 'retry_after_max'\n",
-            "ERROR:trafilatura.downloads:download error: https://investinglive.com/news/greer-says-us-china-trade-truce-extension-hinges-on-rare-earths/ Retry.__init__() got an unexpected keyword argument 'retry_after_max'\n",
-            "ERROR:trafilatura.downloads:download error: https://investinglive.com/news/canada-retail-sales-comes-in-stronger-at-0-8-vs-0-7-estimate-core-up-1-0-vs-0-7-estimate/ Retry.__init__() got an unexpected keyword argument 'retry_after_max'\n",
-            "ERROR:trafilatura.downloads:download error: https://investinglive.com/news/investinglive-european-news-wrap-stock-markets-remain-under-pressure-bonds-rally-on-slowdown-expectations/ Retry.__init__() got an unexpected keyword argument 'retry_after_max'\n",
-            "ERROR:trafilatura.downloads:download error: https://investinglive.com/news/what-are-the-main-events-for-today-90/ Retry.__init__() got an unexpected keyword argument 'retry_after_max'\n",
-            "ERROR:trafilatura.downloads:download error: https://investinglive.com/news/uk-october-retail-sales-0-7-vs-0-0-m-m-expected/ Retry.__init__() got an unexpected keyword argument 'retry_after_max'\n",
-            "ERROR:trafilatura.downloads:download error: https://investinglive.com/news/investinglive-asia-pacific-market-news-red-friday-as-asia-s-ai-trade-unravels/ Retry.__init__() got an unexpected keyword argument 'retry_after_max'\n",
-            "ERROR:trafilatura.downloads:download error: https://investinglive.com/news/us-envoys-float-nato-membership-for-ukraine-in-exchange-for-donbas-wsj-reports/ Retry.__init__() got an unexpected keyword argument 'retry_after_max'\n",
-            "ERROR:trafilatura.downloads:download error: https://investinglive.com/news/us-approved-nearly-900-000-nvidia-and-amd-ai-chips-for-china-raises-more-questions-than-answers/ Retry.__init__() got an unexpected keyword argument 'retry_after_max'\n",
-            "ERROR:trafilatura.downloads:download error: https://investinglive.com/news/japan-inflation-picks-up-but-misses-forecasts-as-core-core-slows-to-2-2/ Retry.__init__() got an unexpected keyword argument 'retry_after_max'\n",
-            "ERROR:trafilatura.downloads:download error: https://investinglive.com/news/investinglive-americas-fx-news-wrap-19-nov-inflation-worries-sink-stocks/ Retry.__init__() got an unexpected keyword argument 'retry_after_max'\n",
-            "ERROR:trafilatura.downloads:download error: https://investinglive.com/news/canada-seeks-interim-u-s-tariff-deal-by-year-end-cbc-reports/ Retry.__init__() got an unexpected keyword argument 'retry_after_max'\n",
-            "ERROR:trafilatura.downloads:download error: https://investinglive.com/news/trump-weighs-another-strike-on-iran-as-hormuz-shipping-risks-mount-returns-to-washington-after-overseas-trip/ Retry.__init__() got an unexpected keyword argument 'retry_after_max'\n",
-            "ERROR:trafilatura.downloads:download error: https://investinglive.com/news/poland-s-tusk-it-doesn-t-look-probable-that-russia-will-be-ready-to-negotiate-peace-before-spring/ Retry.__init__() got an unexpected keyword argument 'retry_after_max'\n",
-            "ERROR:trafilatura.downloads:download error: https://investinglive.com/news/canada-october-producer-price-index-12-6-vs-14-5-y-y-prior/ Retry.__init__() got an unexpected keyword argument 'retry_after_max'\n",
-            "ERROR:trafilatura.downloads:download error: https://investinglive.com/news/us-initial-jobless-claims-203k-vs-197k-estimate/ Retry.__init__() got an unexpected keyword argument 'retry_after_max'\n",
-            "ERROR:trafilatura.downloads:download error: https://investinglive.com/news/us-november-philly-fed-vs-20-0-expected/ Retry.__init__() got an unexpected keyword argument 'retry_after_max'\n",
-            "ERROR:trafilatura.downloads:download error: https://investinglive.com/news/investinglive-european-news-wrap-us-stocks-recover-amid-anthropic-enthusiasm/ Retry.__init__() got an unexpected keyword argument 'retry_after_max'\n",
-            "ERROR:trafilatura.downloads:download error: https://investinglive.com/news/what-are-the-main-events-for-today-89/ Retry.__init__() got an unexpected keyword argument 'retry_after_max'\n",
-            "ERROR:trafilatura.downloads:download error: https://investinglive.com/news/investinglive-asia-pacific-market-news-oil-holds-near-92-as-gulf-attacks-mount/ Retry.__init__() got an unexpected keyword argument 'retry_after_max'\n"
-          ]
-        },
-        {
-          "output_type": "stream",
-          "name": "stdout",
-          "text": [
-            "  25 entries\n",
+            " 2026-05-30 → 2026-06-06: 9 articles\n",
+            " 2026-06-06 → 2026-06-13: 27 articles\n",
+            " 2026-06-13 → 2026-06-20: 25 articles\n",
+            " 2026-06-20 → 2026-06-27: 27 articles\n",
+            " 2026-06-27 → 2026-07-04: 39 articles\n",
+            " 2026-07-04 → 2026-07-11: 39 articles\n",
+            " 2026-07-11 → 2026-07-18: 7 articles\n",
+            " 2026-07-18 → 2026-07-25: 31 articles\n",
+            " 2026-07-25 → 2026-08-01: 54 articles\n",
+            " 2026-08-01 → 2026-08-08: 50 articles\n",
+            " 2026-08-08 → 2026-08-15: 8 articles\n",
+            " 2026-08-15 → 2026-08-22: 7 articles\n",
+            " 2026-08-22 → 2026-08-29: 65 articles\n",
+            " 2026-08-29 → 2026-09-05: 8 articles\n",
+            " 2026-09-05 → 2026-09-12: 100 articles Truncated (100)\n",
+            " 2026-09-12 → 2026-09-19: 1 articles\n",
+            " 2026-09-19 → 2026-09-26: 11 articles\n",
+            " 2026-09-26 → 2026-10-03: 98 articles\n",
+            " 2026-10-03 → 2026-10-10: 90 articles\n",
+            " 2026-10-10 → 2026-10-17: 16 articles\n",
+            " 2026-10-17 → 2026-10-24: 9 articles\n",
+            " 2026-10-24 → 2026-10-31: 86 articles\n",
+            " 2026-10-31 → 2026-11-07: 100 articles Truncated (100)\n",
+            " 2026-11-07 → 2026-11-14: 100 articles Truncated (100)\n",
+            " 2026-11-14 → 2026-11-21: 62 articles\n",
+            " 2026-11-21 → 2026-11-26: 100 articles Truncated (100)\n",
             "\n",
-            "✅ Cell 13 done: 0 articles (deduped, body > 100 chars)\n",
-            "⚠️  No articles fetched. Check RSS_FEEDS in Cell 12 and errors above.\n"
+            "✅ Fetching data done: +1147 from Google News, total news_df = 1147\n",
+            "   date range: 2026-06-01 07:00:00+00:00 → 2026-11-26 07:45:13+00:00\n",
+            "           published_at_utc                                                                                        title\n",
+            "0 2026-06-05 07:00:00+00:00  Pound To USD Forecast: Is Now a Good Time to Buy US Dollars with Pounds? - Good Money Guide\n",
+            "1 2026-06-01 07:00:00+00:00                           EUR/USD Forecast: Is the euro still losing the battle? - FOREX.com\n",
+            "2 2026-06-05 07:00:00+00:00              GBP/USD: Elliott Wave Analysis and Forecast for 05.06.26–12.06.26 - LiteFinance\n",
+            "3 2026-06-05 07:00:00+00:00      The Most Watched Levels on the Chart? for CAPITALCOM:EURUSD by Capitalcom - TradingView\n",
+            "4 2026-06-04 07:00:00+00:00              Forex Seasonality – June 2026: Will EUR/USD Rally Back toward 1.18? - FOREX.com\n"
           ]
         }
-      ]
-    },
-    {
-      "cell_type": "code",
+      ],
       "source": [
         "#GOOGLE NEWS RSS (LAST 6 MONTHS, WEEKLY WINDOWS)\n",
         "#Google News caps at ~100 items/query\n",
@@ -1171,313 +1410,47 @@
         "if len(news_df) > 0:\n",
         "    print(f\"   date range: {news_df['published_at_utc'].min()} → {news_df['published_at_utc'].max()}\")\n",
         "    print(news_df[[\"published_at_utc\", \"title\"]].head(5).to_string())"
-      ],
+      ]
+    },
+    {
+      "cell_type": "markdown",
+      "metadata": {
+        "id": "79le2H7fvYqg"
+      },
+      "source": [
+        "LIVE MARKET EXECUTOR LOOP"
+      ]
+    },
+    {
+      "cell_type": "code",
+      "execution_count": 14,
       "metadata": {
         "colab": {
           "base_uri": "https://localhost:8080/"
         },
-        "id": "r4liwTuxG14z",
-        "outputId": "15900b5d-675e-4be3-9340-b9ef02025213"
+        "id": "3V_ZP_Dusuh-",
+        "outputId": "43645474-0b2b-4603-81f2-a6b1b302ca99"
       },
-      "execution_count": null,
       "outputs": [
         {
           "output_type": "stream",
           "name": "stdout",
           "text": [
-            " 2026-05-25 → 2026-06-01: 5 articles\n",
-            " 2026-06-01 → 2026-06-08: 8 articles\n",
-            " 2026-06-08 → 2026-06-15: 15 articles\n",
-            " 2026-06-15 → 2026-06-22: 5 articles\n",
-            " 2026-06-22 → 2026-06-29: 33 articles\n",
-            " 2026-06-29 → 2026-07-06: 12 articles\n",
-            " 2026-07-06 → 2026-07-13: 9 articles\n",
-            " 2026-07-13 → 2026-07-20: 26 articles\n",
-            " 2026-07-20 → 2026-07-27: 9 articles\n",
-            " 2026-07-27 → 2026-08-03: 10 articles\n",
-            " 2026-08-03 → 2026-08-10: 9 articles\n",
-            " 2026-08-10 → 2026-08-17: 9 articles\n",
-            " 2026-08-17 → 2026-08-24: 9 articles\n",
-            " 2026-08-24 → 2026-08-31: 8 articles\n",
-            " 2026-08-31 → 2026-09-07: 11 articles\n",
-            " 2026-09-07 → 2026-09-14: 5 articles\n",
-            " 2026-09-14 → 2026-09-21: 4 articles\n",
-            " 2026-09-21 → 2026-09-28: 27 articles\n",
-            " 2026-09-28 → 2026-10-05: 24 articles\n",
-            " 2026-10-05 → 2026-10-12: 18 articles\n",
-            " 2026-10-12 → 2026-10-19: 24 articles\n",
-            " 2026-10-19 → 2026-10-26: 11 articles\n",
-            " 2026-10-26 → 2026-11-02: 12 articles\n",
-            " 2026-11-02 → 2026-11-09: 13 articles\n",
-            " 2026-11-09 → 2026-11-16: 30 articles\n",
-            " 2026-11-16 → 2026-11-21: 100 articles Truncated (100)\n",
+            "Candle/journal files visible from Colab:\n",
+            "  cnn_candletstick_dataset\n",
+            "  trade_journal.csv\n",
+            "  candles_meta.json\n",
+            "  candles_AUDUSD.csv\n",
+            "  candles_USDJPY.csv\n",
+            "  candles_GBPUSD.csv\n",
+            "  candles_USDCAD.csv\n",
+            "  candles_EURUSD.csv\n",
             "\n",
-            "✅ Fetching data done: +413 from Google News, total news_df = 413\n",
-            "   date range: 2026-05-26 07:00:00+00:00 → 2026-11-21 06:31:07+00:00\n",
-            "           published_at_utc                                                                                             title\n",
-            "0 2026-06-01 07:00:00+00:00                                EUR/USD Forecast: Is the euro still losing the battle? - FOREX.com\n",
-            "1 2026-05-29 07:00:00+00:00                                Trade of the week: short USD/JPY as downtrend resumes - www.ig.com\n",
-            "2 2026-05-26 07:00:00+00:00                             USD/JPY Update: Is the yen struggling to regain strength? - FOREX.com\n",
-            "3 2026-05-26 07:00:00+00:00  AUD/USD, NZD/USD Forecast: CPI, RBNZ create volatility events but crude remains king - FOREX.com\n",
-            "4 2026-05-31 07:00:00+00:00           Australian Dollar Outlook: AUD/USD Extends Gains, But Pullback Risks Remain - FOREX.com\n"
+            "candles_meta.json exists: True\n",
+            "candles_EURUSD.csv exists: True\n"
           ]
         }
-      ]
-    },
-    {
-      "cell_type": "code",
-      "source": [
-        "#CHECKING DUPLICATIONS\n",
-        "print(\"Total:\", len(news_df))\n",
-        "print(\"Unique URLs:\", news_df[\"url\"].nunique())\n",
-        "print(\"Unique titles (exact):\", news_df[\"title\"].nunique())\n",
-        "\n",
-        "# loose duplicate check: first 60 chars of title\n",
-        "news_df[\"_tkey\"] = news_df[\"title\"].str.lower().str[:60]\n",
-        "print(\"Unique title-prefixes:\", news_df[\"_tkey\"].nunique())\n",
-        "del news_df[\"_tkey\"]\n",
-        "\n",
-        "\n",
-        "print(\"Body length: min={}, median={}, max={}\".format(\n",
-        "    news_df[\"body\"].str.len().min(),\n",
-        "    int(news_df[\"body\"].str.len().median()),\n",
-        "    news_df[\"body\"].str.len().max(),\n",
-        "))\n",
-        "gn_sample = news_df[news_df[\"source\"] == \"google_news\"].head(1)\n",
-        "if len(gn_sample) > 0:\n",
-        "    print(\"\\nSample Google News body:\\n\", gn_sample[\"body\"].iloc[0][:400])\n"
       ],
-      "metadata": {
-        "id": "39Ks-LEmSWbx"
-      },
-      "execution_count": null,
-      "outputs": []
-    },
-    {
-      "cell_type": "code",
-      "source": [
-        "# ============================================================\n",
-        "#  NEWS SENTIMENT CLASSIFIER (Groq primary, Gemini fallback)\n",
-        "# Each article -> {\"sentiment\": float, \"impact\": ..., \"currency\": ...}\n",
-        "# Failures are cached as {\"__failed__\": True} so re-runs skip them.\n",
-        "# Cache saved every 50 articles (crash-safe).\n",
-        "# Parses strictly-but-permissively: accepts string numbers, remaps\n",
-        "# unknown currencies to USD (XAU/BTC/CNH/etc), logs every rejection.\n",
-        "# ============================================================\n",
-        "\n",
-        "import json, re, os, time\n",
-        "\n",
-        "NEWS_CACHE_PATH = \"/content/drive/MyDrive/news_sentiment_cache.json\"\n",
-        "\n",
-        "NEWS_SYSTEM = (\n",
-        "    \"You are a forex news sentiment classifier. \"\n",
-        "    \"Return ONLY a JSON object with exactly these keys: \"\n",
-        "    '{\"sentiment\": <float between -1.0 and 1.0>, '\n",
-        "    '\"impact\": \"LOW\" or \"MEDIUM\" or \"HIGH\", '\n",
-        "    '\"currency\": \"USD\" or \"EUR\" or \"GBP\" or \"JPY\" or \"AUD\" or \"CAD\" or \"CHF\" or \"NZD\"}. '\n",
-        "    \"sentiment: negative = bearish for that currency, positive = bullish. \"\n",
-        "    \"impact: likelihood this news moves the currency in the next 1-4 hours. \"\n",
-        "    \"If the article is not about a specific currency (e.g. generic commodities, \"\n",
-        "    \"equities, crypto), still pick the most plausible affected currency. \"\n",
-        "    \"Use only the text given. Do not invent prices or events. \"\n",
-        "    \"Output JSON only, no prose.\"\n",
-        ")\n",
-        "\n",
-        "VALID_CURRENCIES = {\"USD\", \"EUR\", \"GBP\", \"JPY\", \"AUD\", \"CAD\", \"CHF\", \"NZD\"}\n",
-        "\n",
-        "def parse_news_json(text):\n",
-        "    \"\"\"Extract JSON, validate fields permissively. Returns dict or None.\"\"\"\n",
-        "    if not text:\n",
-        "        return None\n",
-        "    m = re.search(r\"\\{.*\\}\", text, re.S)\n",
-        "    if not m:\n",
-        "        print(f\"  reject: no JSON in response: {text[:80]!r}\")\n",
-        "        return None\n",
-        "    try:\n",
-        "        out = json.loads(m.group(0))\n",
-        "    except Exception as e:\n",
-        "        print(f\"  reject: JSON parse error: {e} | {m.group(0)[:80]!r}\")\n",
-        "        return None\n",
-        "\n",
-        "    # sentiment: accept strings OR numbers\n",
-        "    s_raw = out.get(\"sentiment\")\n",
-        "    try:\n",
-        "        s = float(s_raw)\n",
-        "    except (TypeError, ValueError):\n",
-        "        print(f\"  reject: sentiment not numeric: {s_raw!r}\")\n",
-        "        return None\n",
-        "    if not (-1.0 <= s <= 1.0):\n",
-        "        print(f\"  reject: sentiment out of range: {s}\")\n",
-        "        return None\n",
-        "\n",
-        "    # impact: tolerant of casing\n",
-        "    imp = str(out.get(\"impact\", \"\")).strip().upper()\n",
-        "    if imp not in NEWS_IMPACT_MAP:\n",
-        "        print(f\"  reject: impact invalid: {imp!r}\")\n",
-        "        return None\n",
-        "\n",
-        "    # currency: remap unknown to USD\n",
-        "    cur = str(out.get(\"currency\", \"\")).strip().upper()\n",
-        "    if cur not in VALID_CURRENCIES:\n",
-        "        print(f\"  remap: currency {cur!r} -> USD\")\n",
-        "        cur = \"USD\"\n",
-        "\n",
-        "    return {\"sentiment\": s, \"impact\": imp, \"currency\": cur}\n",
-        "\n",
-        "def _call_llm(client, model, text):\n",
-        "    \"\"\"One LLM call, returns raw text or None.\"\"\"\n",
-        "    r = client.chat.completions.create(\n",
-        "        model=model,\n",
-        "        messages=[\n",
-        "            {\"role\": \"system\", \"content\": NEWS_SYSTEM},\n",
-        "            {\"role\": \"user\",   \"content\": text + \"\\n\\nRespond with JSON only.\"},\n",
-        "        ],\n",
-        "        temperature=0,\n",
-        "        response_format={\"type\": \"json_object\"},\n",
-        "        max_tokens=250,\n",
-        "    )\n",
-        "    return r.choices[0].message.content\n",
-        "\n",
-        "def classify_one(article):\n",
-        "    \"\"\"Try Groq, fall back to Gemini on rate limit. Returns dict or None.\"\"\"\n",
-        "    text = f\"Title: {article['title']}\\n\\nBody: {article['body']}\"\n",
-        "    if len(text) > 6000:\n",
-        "      text = text[:6000] + \"\\n\\n[truncated]\"\n",
-        "    # Attempt 1: Groq\n",
-        "    try:\n",
-        "        raw = _call_llm(news_llm, NEWS_LLM_MODEL, text)\n",
-        "        return parse_news_json(raw)\n",
-        "    except Exception as e:\n",
-        "        err_name = type(e).__name__\n",
-        "        if \"RateLimit\" in err_name:\n",
-        "            pass\n",
-        "        elif \"BadRequest\" in err_name:\n",
-        "          print(f\" Groq 400 on {article['url'][:60]}: {e}\")\n",
-        "          return None\n",
-        "        else :\n",
-        "          print(f\" Groq failed on {articles['url'][:60]}:{err_name}\")\n",
-        "\n",
-        "        # else fall through to Gemini\n",
-        "\n",
-        "    # Attempt 2: Gemini (only reached on Groq rate limit)\n",
-        "    try:\n",
-        "        raw = _call_llm(gemini_llm, GEMINI_NEWS_MODEL, text)\n",
-        "        return parse_news_json(raw)\n",
-        "    except Exception as e:\n",
-        "        print(f\"  Gemini failed on {article['url'][:60]}: {type(e).__name__}\")\n",
-        "        return None\n",
-        "\n",
-        "# ---------- load cache ----------\n",
-        "cache = {}\n",
-        "if os.path.exists(NEWS_CACHE_PATH):\n",
-        "    try:\n",
-        "        with open(NEWS_CACHE_PATH) as f:\n",
-        "            cache = json.load(f)\n",
-        "        n_ok = sum(1 for v in cache.values() if isinstance(v, dict) and not v.get(\"__failed__\"))\n",
-        "        n_bad = sum(1 for v in cache.values() if isinstance(v, dict) and v.get(\"__failed__\"))\n",
-        "        print(f\"Loaded {len(cache)} cache entries ({n_ok} ok, {n_bad} failed)\")\n",
-        "    except Exception:\n",
-        "        cache = {}\n",
-        "\n",
-        "# ---------- main loop ----------\n",
-        "results = []\n",
-        "for i, art in enumerate(news_df.itertuples(index=False)):\n",
-        "    key = art.url\n",
-        "\n",
-        "    # cache hit?\n",
-        "    if key in cache:\n",
-        "        entry = cache[key]\n",
-        "        if isinstance(entry, dict) and entry.get(\"__failed__\"):\n",
-        "            results.append(None)        # previously failed; skip\n",
-        "        else:\n",
-        "            results.append(entry)\n",
-        "        continue\n",
-        "\n",
-        "    # cache miss: classify\n",
-        "    out = classify_one({\"title\": art.title, \"url\": art.url, \"body\": art.body})\n",
-        "    if out is not None:\n",
-        "        out[\"url\"] = key\n",
-        "        out[\"published_at_utc\"] = art.published_at_utc.isoformat()\n",
-        "        results.append(out)\n",
-        "        cache[key] = out\n",
-        "    else:\n",
-        "        cache[key] = {\"__failed__\": True}\n",
-        "        results.append(None)\n",
-        "\n",
-        "    if (i + 1) % 20 == 0:\n",
-        "        print(f\"  classified {i+1}/{len(news_df)}\")\n",
-        "\n",
-        "    time.sleep(2.5)\n",
-        "\n",
-        "    if (i + 1) % 50 == 0:\n",
-        "        with open(NEWS_CACHE_PATH, \"w\") as f:\n",
-        "            json.dump(cache, f)\n",
-        "        print(f\"  💾 cache saved at {i+1}/{len(news_df)}\")\n",
-        "\n",
-        "# final save\n",
-        "with open(NEWS_CACHE_PATH, \"w\") as f:\n",
-        "    json.dump(cache, f)\n",
-        "\n",
-        "# ---------- build news_scored (excluding failed entries) ----------\n",
-        "news_scored = pd.DataFrame([\n",
-        "    r for r in results\n",
-        "    if r is not None and not (isinstance(r, dict) and r.get(\"__failed__\"))\n",
-        "])\n",
-        "if len(news_scored) > 0:\n",
-        "    news_scored[\"published_at_utc\"] = pd.to_datetime(news_scored[\"published_at_utc\"], utc=True)\n",
-        "\n",
-        "n_total = len(news_df)\n",
-        "n_ok = len(news_scored)\n",
-        "n_fail = n_total - n_ok\n",
-        "print(f\"\\n✅ Cell 14 done: {n_ok}/{n_total} articles classified ({n_fail} failed)\")\n",
-        "if n_ok > 0:\n",
-        "    print(news_scored[[\"published_at_utc\", \"sentiment\", \"impact\", \"currency\"]].head(5).to_string())"
-      ],
-      "metadata": {
-        "id": "7PHdTmVc0Xjp"
-      },
-      "execution_count": null,
-      "outputs": []
-    },
-    {
-      "cell_type": "code",
-      "source": [
-        "print(\"cache size:\", len(cache))\n",
-        "print(\"results list length:\", len(results))\n",
-        "print(\"non-None results:\", sum(1 for r in results if r is not None))\n",
-        "print(\"None results:\", sum(1 for r in results if r is None))\n",
-        "\n",
-        "# how many cache entries are valid dicts?\n",
-        "valid_cache = sum(1 for v in cache.values() if isinstance(v, dict) and \"sentiment\" in v)\n",
-        "print(\"valid cache entries:\", valid_cache)\n",
-        "\n",
-        "# sample some recent failures by looking at articles classified but not in news_scored\n",
-        "classified_urls = set(news_scored[\"url\"])\n",
-        "missing_from_scored = [art.url for art in news_df.itertuples(index=False) if art.url in cache and art.url not in classified_urls]\n",
-        "print(\"\\nIn cache but NOT in news_scored:\", len(missing_from_scored))\n",
-        "if missing_from_scored:\n",
-        "    print(\"sample missing URLs:\")\n",
-        "    for u in missing_from_scored[:5]:\n",
-        "        print(f\"  {u[:80]}\")\n",
-        "        print(f\"  cache entry: {cache[u]}\")"
-      ],
-      "metadata": {
-        "id": "mr0Nj6hLzYj6"
-      },
-      "execution_count": null,
-      "outputs": []
-    },
-    {
-      "cell_type": "markdown",
-      "source": [
-        "LIVE MARKET EXECUTOR LOOP"
-      ],
-      "metadata": {
-        "id": "79le2H7fvYqg"
-      }
-    },
-    {
-      "cell_type": "code",
       "source": [
         "import os\n",
         "\n",
@@ -1491,80 +1464,39 @@
         "# Check specifically for meta\n",
         "print(f\"\\ncandles_meta.json exists: {os.path.exists('/content/drive/MyDrive/candles_meta.json')}\")\n",
         "print(f\"candles_EURUSD.csv exists: {os.path.exists('/content/drive/MyDrive/candles_EURUSD.csv')}\")"
-      ],
+      ]
+    },
+    {
+      "cell_type": "code",
+      "execution_count": 54,
       "metadata": {
         "colab": {
           "base_uri": "https://localhost:8080/"
         },
-        "id": "3V_ZP_Dusuh-",
-        "outputId": "a084303f-3f62-43e9-ebce-e80ca990d7a2"
+        "id": "ftCJxoCnv7NF",
+        "outputId": "31c4e831-4749-4ac1-88ca-4b57fa7cf307"
       },
-      "execution_count": null,
       "outputs": [
         {
           "output_type": "stream",
           "name": "stdout",
           "text": [
-            "Candle/journal files visible from Colab:\n",
-            "  cnn_candletstick_dataset\n",
-            "  candles_USDJPY.csv\n",
-            "  candles_USDCAD.csv\n",
-            "  trade_journal.csv\n",
-            "  candles_meta.json\n",
-            "  candles_AUDUSD.csv\n",
-            "  candles_EURUSD.csv\n",
-            "  candles_GBPUSD.csv\n",
+            "META_PATH exists: True\n",
+            "Candle meta age: 47 min (fetch at 2026-11-27T11:00:06.862287+00:00)\n",
+            "  EURUSD: SELL (conf=0.47) | LLM check skipped\n",
+            "  GBPUSD: SELL (conf=0.45) | LLM check skipped\n",
+            "  USDCAD: HOLD | too close to call (0.38 vs 0.37, need a gap of 0.02)\n",
+            "  AUDUSD: SELL (conf=0.46) | LLM check skipped\n",
+            "  USDJPY: SELL (conf=0.45) | LLM check skipped\n",
+            "Telegram: failed (status 404)\n",
             "\n",
-            "candles_meta.json exists: True\n",
-            "candles_EURUSD.csv exists: True\n"
+            "✅ Signal generation complete. Journal: /content/drive/MyDrive/trade_journal.csv\n"
           ]
         }
-      ]
-    },
-    {
-      "cell_type": "code",
-      "source": [
-        "print(\"bundle:\", \"bundle\" in globals())\n",
-        "print(\"  model inside bundle:\", \"model\" in bundle if \"bundle\" in globals() else \"N/A\")\n",
-        "print(\"decide:\", \"decide\" in globals())\n",
-        "print(\"send_telegram:\", \"send_telegram\" in globals())\n",
-        "print(\"news_scored:\", \"news_scored\" in globals())\n",
-        "print(\"news_df:\", \"news_df\" in globals())\n",
-        "print(\"FEATURE_COLS:\", \"FEATURE_COLS\" in globals())\n",
-        "print(\"make_features:\", \"make_features\" in globals())\n",
-        "print(\"predict_signal:\", \"predict_signal\" in globals())"
       ],
-      "metadata": {
-        "colab": {
-          "base_uri": "https://localhost:8080/"
-        },
-        "id": "xnTthokwtg3x",
-        "outputId": "24bc814e-12ef-4ada-ef1f-e4cc498e3f2a"
-      },
-      "execution_count": null,
-      "outputs": [
-        {
-          "output_type": "stream",
-          "name": "stdout",
-          "text": [
-            "bundle: True\n",
-            "  model inside bundle: True\n",
-            "decide: True\n",
-            "send_telegram: True\n",
-            "news_scored: False\n",
-            "news_df: True\n",
-            "FEATURE_COLS: True\n",
-            "make_features: True\n",
-            "predict_signal: True\n"
-          ]
-        }
-      ]
-    },
-    {
-      "cell_type": "code",
       "source": [
         "# ============================================================\n",
-        "# CELL 17a — SIGNAL GENERATOR (Colab, once per H1 close)\n",
+        "#  — SIGNAL GENERATOR (Colab, once per H1 close)\n",
         "# ============================================================\n",
         "import json, os, uuid, glob\n",
         "from datetime import datetime, timezone\n",
@@ -1666,36 +1598,102 @@
         "\n",
         "# ---------- RUN ----------\n",
         "run_signal_generator()"
-      ],
-      "metadata": {
-        "colab": {
-          "base_uri": "https://localhost:8080/"
-        },
-        "id": "ftCJxoCnv7NF",
-        "outputId": "1fb91be5-769a-49da-8eff-83ebed660a14"
-      },
-      "execution_count": null,
-      "outputs": [
-        {
-          "output_type": "stream",
-          "name": "stdout",
-          "text": [
-            "META_PATH exists: True\n",
-            "Candle meta age: 24 min (fetch at 2026-11-21T17:00:08.176784+00:00)\n",
-            "  EURUSD: HOLD | model says HOLD\n",
-            "  GBPUSD: HOLD | model says HOLD\n",
-            "  USDCAD: HOLD | model says HOLD\n",
-            "  AUDUSD: HOLD | model says HOLD\n",
-            "  USDJPY: HOLD | model says HOLD\n",
-            "Telegram: sent\n",
-            "\n",
-            "✅ Signal generation complete. Journal: /content/drive/MyDrive/trade_journal.csv\n"
-          ]
-        }
       ]
     },
     {
       "cell_type": "code",
+      "execution_count": null,
+      "metadata": {
+        "colab": {
+          "base_uri": "https://localhost:8080/"
+        },
+        "id": "AcGNGRDOgbEp",
+        "outputId": "5453e60d-8a9b-4c85-ec82-5ec3467a41c6"
+      },
+      "outputs": [
+        {
+          "name": "stdout",
+          "output_type": "stream",
+          "text": [
+            "Rows: 70\n",
+            "\n",
+            "Columns: ['signal_id', 'created_utc', 'candle_time', 'pair', 'signal', 'confidence', 'prob_buy', 'prob_hold', 'prob_sell', 'llm_note', 'approved', 'approval_reason', 'order_id', 'fill_price', 'status']\n",
+            "\n",
+            "Contents:\n",
+            "   signal_id                       created_utc                candle_time    pair signal  confidence  prob_buy  prob_hold  prob_sell                                                                                                                                      llm_note approved approval_reason  order_id  fill_price   status\n",
+            "0   d3957d45  2026-11-21T15:36:38.794621+00:00  2026-11-20T23:00:00+00:00  EURUSD   HOLD       0.588     0.206      0.588      0.206                                                                                                                               model says HOLD       no     hold_signal       NaN         NaN  pending\n",
+            "1   8695a9c0  2026-11-21T15:36:38.794621+00:00  2026-11-20T23:00:00+00:00  GBPUSD   HOLD       0.499     0.270      0.499      0.232                                                                                                                               model says HOLD       no     hold_signal       NaN         NaN  pending\n",
+            "2   f8b2d9dd  2026-11-21T15:36:38.794621+00:00  2026-11-20T23:00:00+00:00  USDCAD   HOLD       0.651     0.172      0.651      0.178                                                                                                                               model says HOLD       no     hold_signal       NaN         NaN  pending\n",
+            "3   278d7985  2026-11-21T15:36:38.794621+00:00  2026-11-20T23:00:00+00:00  AUDUSD   HOLD       0.578     0.199      0.578      0.223                                                                                                                               model says HOLD       no     hold_signal       NaN         NaN  pending\n",
+            "4   7f4a05f8  2026-11-21T15:36:38.794621+00:00  2026-11-20T23:00:00+00:00  USDJPY   HOLD       0.667     0.161      0.667      0.172                                                                                                                               model says HOLD       no     hold_signal       NaN         NaN  pending\n",
+            "5   baa4bf17  2026-11-21T16:59:27.227922+00:00  2026-11-20T23:00:00+00:00  EURUSD   HOLD       0.574     0.216      0.574      0.210                                                                                                                               model says HOLD       no     hold_signal       NaN         NaN  pending\n",
+            "6   6e645825  2026-11-21T16:59:27.227922+00:00  2026-11-20T23:00:00+00:00  GBPUSD   HOLD       0.487     0.271      0.487      0.241                                                                                                                               model says HOLD       no     hold_signal       NaN         NaN  pending\n",
+            "7   3794ee7b  2026-11-21T16:59:27.227922+00:00  2026-11-20T23:00:00+00:00  USDCAD   HOLD       0.646     0.176      0.646      0.178                                                                                                                               model says HOLD       no     hold_signal       NaN         NaN  pending\n",
+            "8   3d2f9e62  2026-11-21T16:59:27.227922+00:00  2026-11-20T23:00:00+00:00  AUDUSD   HOLD       0.565     0.210      0.565      0.224                                                                                                                               model says HOLD       no     hold_signal       NaN         NaN  pending\n",
+            "9   7e1592eb  2026-11-21T16:59:27.227922+00:00  2026-11-20T23:00:00+00:00  USDJPY   HOLD       0.666     0.166      0.666      0.168                                                                                                                               model says HOLD       no     hold_signal       NaN         NaN  pending\n",
+            "10  d64521cc  2026-11-21T17:22:13.266377+00:00  2026-11-20T23:00:00+00:00  EURUSD   HOLD       0.574     0.216      0.574      0.210                                                                                                                               model says HOLD       no     hold_signal       NaN         NaN  pending\n",
+            "11  2a774d93  2026-11-21T17:22:13.266377+00:00  2026-11-20T23:00:00+00:00  GBPUSD   HOLD       0.487     0.271      0.487      0.241                                                                                                                               model says HOLD       no     hold_signal       NaN         NaN  pending\n",
+            "12  c64fa8ab  2026-11-21T17:22:13.266377+00:00  2026-11-20T23:00:00+00:00  USDCAD   HOLD       0.646     0.176      0.646      0.178                                                                                                                               model says HOLD       no     hold_signal       NaN         NaN  pending\n",
+            "13  6f77b638  2026-11-21T17:22:13.266377+00:00  2026-11-20T23:00:00+00:00  AUDUSD   HOLD       0.565     0.210      0.565      0.224                                                                                                                               model says HOLD       no     hold_signal       NaN         NaN  pending\n",
+            "14  0350949b  2026-11-21T17:22:13.266377+00:00  2026-11-20T23:00:00+00:00  USDJPY   HOLD       0.666     0.166      0.666      0.168                                                                                                                               model says HOLD       no     hold_signal       NaN         NaN  pending\n",
+            "15  70b51192  2026-11-21T17:23:50.669666+00:00  2026-11-20T23:00:00+00:00  EURUSD   HOLD       0.574     0.216      0.574      0.210                                                                                                                               model says HOLD       no     hold_signal       NaN         NaN  pending\n",
+            "16  60df1be8  2026-11-21T17:23:50.669666+00:00  2026-11-20T23:00:00+00:00  GBPUSD   HOLD       0.487     0.271      0.487      0.241                                                                                                                               model says HOLD       no     hold_signal       NaN         NaN  pending\n",
+            "17  07a96260  2026-11-21T17:23:50.669666+00:00  2026-11-20T23:00:00+00:00  USDCAD   HOLD       0.646     0.176      0.646      0.178                                                                                                                               model says HOLD       no     hold_signal       NaN         NaN  pending\n",
+            "18  71affe16  2026-11-21T17:23:50.669666+00:00  2026-11-20T23:00:00+00:00  AUDUSD   HOLD       0.565     0.210      0.565      0.224                                                                                                                               model says HOLD       no     hold_signal       NaN         NaN  pending\n",
+            "19  6a738cd9  2026-11-21T17:23:50.669666+00:00  2026-11-20T23:00:00+00:00  USDJPY   HOLD       0.666     0.166      0.666      0.168                                                                                                                               model says HOLD       no     hold_signal       NaN         NaN  pending\n",
+            "20  05dd7e3e  2026-11-22T12:01:52.718661+00:00  2026-11-20T23:00:00+00:00  EURUSD   HOLD       0.574     0.216      0.574      0.210                                                                                                                               model says HOLD       no     hold_signal       NaN         NaN  pending\n",
+            "21  91fc8e61  2026-11-22T12:01:52.718661+00:00  2026-11-20T23:00:00+00:00  GBPUSD   HOLD       0.487     0.271      0.487      0.241                                                                                                                               model says HOLD       no     hold_signal       NaN         NaN  pending\n",
+            "22  1fad4669  2026-11-22T12:01:52.718661+00:00  2026-11-20T23:00:00+00:00  USDCAD   HOLD       0.646     0.176      0.646      0.178                                                                                                                               model says HOLD       no     hold_signal       NaN         NaN  pending\n",
+            "23  ed547721  2026-11-22T12:01:52.718661+00:00  2026-11-20T23:00:00+00:00  AUDUSD   HOLD       0.565     0.210      0.565      0.224                                                                                                                               model says HOLD       no     hold_signal       NaN         NaN  pending\n",
+            "24  a578ac2f  2026-11-22T12:01:52.718661+00:00  2026-11-20T23:00:00+00:00  USDJPY   HOLD       0.666     0.166      0.666      0.168                                                                                                                               model says HOLD       no     hold_signal       NaN         NaN  pending\n",
+            "25  2e6fcfda  2026-11-22T13:03:48.569455+00:00  2026-11-20T23:00:00+00:00  EURUSD   HOLD       0.574     0.216      0.574      0.210                                                                                                                               model says HOLD       no     hold_signal       NaN         NaN  pending\n",
+            "26  245cc4b1  2026-11-22T13:03:48.569455+00:00  2026-11-20T23:00:00+00:00  GBPUSD   HOLD       0.487     0.271      0.487      0.241                                                                                                                               model says HOLD       no     hold_signal       NaN         NaN  pending\n",
+            "27  7e642450  2026-11-22T13:03:48.569455+00:00  2026-11-20T23:00:00+00:00  USDCAD   HOLD       0.646     0.176      0.646      0.178                                                                                                                               model says HOLD       no     hold_signal       NaN         NaN  pending\n",
+            "28  f0537179  2026-11-22T13:03:48.569455+00:00  2026-11-20T23:00:00+00:00  AUDUSD   HOLD       0.565     0.210      0.565      0.224                                                                                                                               model says HOLD       no     hold_signal       NaN         NaN  pending\n",
+            "29  8373e02d  2026-11-22T13:03:48.569455+00:00  2026-11-20T23:00:00+00:00  USDJPY   HOLD       0.666     0.166      0.666      0.168                                                                                                                               model says HOLD       no     hold_signal       NaN         NaN  pending\n",
+            "30  1c5bf6fa  2026-11-22T14:05:34.322405+00:00  2026-11-20T23:00:00+00:00  EURUSD   HOLD       0.574     0.216      0.574      0.210                                                                                                                               model says HOLD       no     hold_signal       NaN         NaN  pending\n",
+            "31  f4e73f87  2026-11-22T14:05:34.322405+00:00  2026-11-20T23:00:00+00:00  GBPUSD   HOLD       0.487     0.271      0.487      0.241                                                                                                                               model says HOLD       no     hold_signal       NaN         NaN  pending\n",
+            "32  a1952afe  2026-11-22T14:05:34.322405+00:00  2026-11-20T23:00:00+00:00  USDCAD   HOLD       0.646     0.176      0.646      0.178                                                                                                                               model says HOLD       no     hold_signal       NaN         NaN  pending\n",
+            "33  eb853898  2026-11-22T14:05:34.322405+00:00  2026-11-20T23:00:00+00:00  AUDUSD   HOLD       0.565     0.210      0.565      0.224                                                                                                                               model says HOLD       no     hold_signal       NaN         NaN  pending\n",
+            "34  cc7f30fd  2026-11-22T14:05:34.322405+00:00  2026-11-20T23:00:00+00:00  USDJPY   HOLD       0.666     0.166      0.666      0.168                                                                                                                               model says HOLD       no     hold_signal       NaN         NaN  pending\n",
+            "35  892b61cf  2026-11-22T16:34:20.020101+00:00  2026-11-20T23:00:00+00:00  EURUSD   HOLD       0.574     0.216      0.574      0.210                                                                                                                               model says HOLD       no     hold_signal       NaN         NaN  pending\n",
+            "36  7130470c  2026-11-22T16:34:20.020101+00:00  2026-11-20T23:00:00+00:00  GBPUSD   HOLD       0.487     0.271      0.487      0.241                                                                                                                               model says HOLD       no     hold_signal       NaN         NaN  pending\n",
+            "37  90867688  2026-11-22T16:34:20.020101+00:00  2026-11-20T23:00:00+00:00  USDCAD   HOLD       0.646     0.176      0.646      0.178                                                                                                                               model says HOLD       no     hold_signal       NaN         NaN  pending\n",
+            "38  f0cb9b14  2026-11-22T16:34:20.020101+00:00  2026-11-20T23:00:00+00:00  AUDUSD   HOLD       0.565     0.210      0.565      0.224                                                                                                                               model says HOLD       no     hold_signal       NaN         NaN  pending\n",
+            "39  235e22aa  2026-11-22T16:34:20.020101+00:00  2026-11-20T23:00:00+00:00  USDJPY   HOLD       0.666     0.166      0.666      0.168                                                                                                                               model says HOLD       no     hold_signal       NaN         NaN  pending\n",
+            "40  203df3cd  2026-11-22T22:03:04.096703+00:00  2026-11-20T23:00:00+00:00  EURUSD   HOLD       0.574     0.216      0.574      0.210                                                                                                                               model says HOLD       no     hold_signal       NaN         NaN  pending\n",
+            "41  342ba680  2026-11-22T22:03:04.096703+00:00  2026-11-20T23:00:00+00:00  GBPUSD   HOLD       0.487     0.271      0.487      0.241                                                                                                                               model says HOLD       no     hold_signal       NaN         NaN  pending\n",
+            "42  8fbbf132  2026-11-22T22:03:04.096703+00:00  2026-11-20T23:00:00+00:00  USDCAD   HOLD       0.646     0.176      0.646      0.178                                                                                                                               model says HOLD       no     hold_signal       NaN         NaN  pending\n",
+            "43  82ff995d  2026-11-22T22:03:04.096703+00:00  2026-11-20T23:00:00+00:00  AUDUSD   HOLD       0.565     0.210      0.565      0.224                                                                                                                               model says HOLD       no     hold_signal       NaN         NaN  pending\n",
+            "44  95541eb5  2026-11-22T22:03:04.096703+00:00  2026-11-20T23:00:00+00:00  USDJPY   HOLD       0.666     0.166      0.666      0.168                                                                                                                               model says HOLD       no     hold_signal       NaN         NaN  pending\n",
+            "45  7d39b034  2026-11-23T02:30:55.093020+00:00  2026-11-23T04:00:00+00:00  EURUSD   HOLD       0.413     0.293      0.413      0.294                                                                                                                               model says HOLD       no     hold_signal       NaN         NaN  pending\n",
+            "46  a06649d6  2026-11-23T02:30:55.093020+00:00  2026-11-23T04:00:00+00:00  GBPUSD   HOLD       0.381     0.290      0.381      0.329                                                                                                                               model says HOLD       no     hold_signal       NaN         NaN  pending\n",
+            "47  9f05cf0e  2026-11-23T02:30:55.093020+00:00  2026-11-23T04:00:00+00:00  USDCAD   HOLD       0.516     0.265      0.516      0.219                                                                                                                               model says HOLD       no     hold_signal       NaN         NaN  pending\n",
+            "48  4b505796  2026-11-23T02:30:55.093020+00:00  2026-11-23T03:00:00+00:00  AUDUSD   HOLD       0.534     0.251      0.534      0.215                                                                                                                               model says HOLD       no     hold_signal       NaN         NaN  pending\n",
+            "49  17bcb043  2026-11-23T02:30:55.093020+00:00  2026-11-23T04:00:00+00:00  USDJPY   HOLD       0.558     0.231      0.558      0.211                                                                                                                               model says HOLD       no     hold_signal       NaN         NaN  pending\n",
+            "50  7be79a0c  2026-11-23T02:31:04.490983+00:00  2026-11-23T04:00:00+00:00  EURUSD   HOLD       0.413     0.293      0.413      0.294                                                                                                                               model says HOLD       no     hold_signal       NaN         NaN  pending\n",
+            "51  2f455b82  2026-11-23T02:31:04.490983+00:00  2026-11-23T04:00:00+00:00  GBPUSD   HOLD       0.381     0.290      0.381      0.329                                                                                                                               model says HOLD       no     hold_signal       NaN         NaN  pending\n",
+            "52  ba74a331  2026-11-23T02:31:04.490983+00:00  2026-11-23T04:00:00+00:00  USDCAD   HOLD       0.516     0.265      0.516      0.219                                                                                                                               model says HOLD       no     hold_signal       NaN         NaN  pending\n",
+            "53  d6d5a4da  2026-11-23T02:31:04.490983+00:00  2026-11-23T03:00:00+00:00  AUDUSD   HOLD       0.534     0.251      0.534      0.215                                                                                                                               model says HOLD       no     hold_signal       NaN         NaN  pending\n",
+            "54  ec34d6cc  2026-11-23T02:31:04.490983+00:00  2026-11-23T04:00:00+00:00  USDJPY   HOLD       0.558     0.231      0.558      0.211                                                                                                                               model says HOLD       no     hold_signal       NaN         NaN  pending\n",
+            "55  1685039b  2026-11-23T02:31:49.025798+00:00  2026-11-23T04:00:00+00:00  EURUSD   HOLD       0.413     0.293      0.413      0.294                                                                                                                               model says HOLD       no     hold_signal       NaN         NaN  pending\n",
+            "56  dce1fd5a  2026-11-23T02:31:49.025798+00:00  2026-11-23T04:00:00+00:00  GBPUSD   HOLD       0.381     0.290      0.381      0.329                                                                                                                               model says HOLD       no     hold_signal       NaN         NaN  pending\n",
+            "57  816eb773  2026-11-23T02:31:49.025798+00:00  2026-11-23T04:00:00+00:00  USDCAD   HOLD       0.516     0.265      0.516      0.219                                                                                                                               model says HOLD       no     hold_signal       NaN         NaN  pending\n",
+            "58  84ee14f7  2026-11-23T02:31:49.025798+00:00  2026-11-23T03:00:00+00:00  AUDUSD   HOLD       0.534     0.251      0.534      0.215                                                                                                                               model says HOLD       no     hold_signal       NaN         NaN  pending\n",
+            "59  2db80be1  2026-11-23T02:31:49.025798+00:00  2026-11-23T04:00:00+00:00  USDJPY   HOLD       0.558     0.231      0.558      0.211                                                                                                                               model says HOLD       no     hold_signal       NaN         NaN  pending\n",
+            "60  169b539c  2026-11-23T03:37:38.311393+00:00  2026-11-23T05:00:00+00:00  EURUSD   HOLD       0.354     0.316      0.331      0.354              groq: agree=False risk=HIGH - Price rising, SMA distances positive, RSI above 50, MACD positive; signals oppose SELL, risk high.       no     hold_signal       NaN         NaN  pending\n",
+            "61  c9655cdb  2026-11-23T03:37:38.311393+00:00  2026-11-23T05:00:00+00:00  GBPUSD   HOLD       0.370     0.328      0.302      0.370  groq: agree=False risk=HIGH - Recent candles rise, most indicators show bullish momentum; model confidence low, contradicts SELL. Risk high.       no     hold_signal       NaN         NaN  pending\n",
+            "62  f0af3f14  2026-11-23T03:37:38.311393+00:00  2026-11-23T04:00:00+00:00  USDCAD   HOLD       0.528     0.248      0.528      0.224                                                                                                                               model says HOLD       no     hold_signal       NaN         NaN  pending\n",
+            "63  040731ad  2026-11-23T03:37:38.311393+00:00  2026-11-23T04:00:00+00:00  AUDUSD   HOLD       0.487     0.282      0.487      0.231                                                                                                                               model says HOLD       no     hold_signal       NaN         NaN  pending\n",
+            "64  9fdb22ab  2026-11-23T03:37:38.311393+00:00  2026-11-23T05:00:00+00:00  USDJPY   HOLD       0.411     0.257      0.411      0.332                                                                                                                               model says HOLD       no     hold_signal       NaN         NaN  pending\n",
+            "65  d5574af7  2026-11-23T03:53:34.728036+00:00  2026-11-23T05:00:00+00:00  EURUSD   SELL       0.354     0.316      0.331      0.354                                                                                                                             LLM check skipped      NaN             NaN       NaN         NaN  pending\n",
+            "66  e6559b58  2026-11-23T03:53:34.728036+00:00  2026-11-23T05:00:00+00:00  GBPUSD   SELL       0.370     0.328      0.302      0.370                                                                                                                             LLM check skipped      NaN             NaN       NaN         NaN  pending\n",
+            "67  a5258964  2026-11-23T03:53:34.728036+00:00  2026-11-23T04:00:00+00:00  USDCAD   HOLD       0.528     0.248      0.528      0.224                                                                                                                               model says HOLD      NaN             NaN       NaN         NaN  pending\n",
+            "68  52a9000b  2026-11-23T03:53:34.728036+00:00  2026-11-23T04:00:00+00:00  AUDUSD   HOLD       0.487     0.282      0.487      0.231                                                                                                                               model says HOLD      NaN             NaN       NaN         NaN  pending\n",
+            "69  923f88b7  2026-11-23T03:53:34.728036+00:00  2026-11-23T05:00:00+00:00  USDJPY   HOLD       0.411     0.257      0.411      0.332                                                                                                                               model says HOLD      NaN             NaN       NaN         NaN  pending\n"
+          ]
+        }
+      ],
       "source": [
         "import pandas as pd\n",
         "jdf = pd.read_csv(\"/content/drive/MyDrive/trade_journal.csv\")\n",
@@ -1703,61 +1701,137 @@
         "print(f\"\\nColumns: {jdf.columns.tolist()}\")\n",
         "print(f\"\\nContents:\")\n",
         "print(jdf.to_string())"
-      ],
+      ]
+    },
+    {
+      "cell_type": "markdown",
+      "metadata": {
+        "id": "eoS9ELP2w_E6"
+      },
+      "source": [
+        "RISK GATE MANAGER\n"
+      ]
+    },
+    {
+      "cell_type": "code",
+      "execution_count": 55,
       "metadata": {
         "colab": {
           "base_uri": "https://localhost:8080/"
         },
-        "id": "AcGNGRDOgbEp",
-        "outputId": "50c04ef5-49f5-4741-b8d8-8c0deeb26fdb"
+        "id": "Kbf189Esw6Hg",
+        "outputId": "070e3889-a8e9-4570-decd-98f7f7a84986"
       },
-      "execution_count": null,
       "outputs": [
         {
           "output_type": "stream",
           "name": "stdout",
           "text": [
-            "Rows: 20\n",
+            "Open positions: 4/3\n",
+            "Open per pair: {'EURUSD': 1, 'GBPUSD': 1, 'USDCAD': 1, 'AUDUSD': 1}\n",
+            "Losses today: 0/3\n",
+            "Pending signals: 94\n",
             "\n",
-            "Columns: ['signal_id', 'created_utc', 'candle_time', 'pair', 'signal', 'confidence', 'prob_buy', 'prob_hold', 'prob_sell', 'llm_note', 'approved', 'approval_reason', 'order_id', 'fill_price', 'status']\n",
+            " ❌ EURUSD HOLD →  no (hold_signal)\n",
+            " ❌ GBPUSD HOLD →  no (hold_signal)\n",
+            " ❌ USDCAD HOLD →  no (hold_signal)\n",
+            " ❌ AUDUSD HOLD →  no (hold_signal)\n",
+            " ❌ USDJPY HOLD →  no (hold_signal)\n",
+            " ❌ EURUSD HOLD →  no (hold_signal)\n",
+            " ❌ GBPUSD HOLD →  no (hold_signal)\n",
+            " ❌ USDCAD HOLD →  no (hold_signal)\n",
+            " ❌ AUDUSD HOLD →  no (hold_signal)\n",
+            " ❌ USDJPY HOLD →  no (hold_signal)\n",
+            " ❌ EURUSD HOLD →  no (hold_signal)\n",
+            " ❌ GBPUSD HOLD →  no (hold_signal)\n",
+            " ❌ USDCAD HOLD →  no (hold_signal)\n",
+            " ❌ AUDUSD HOLD →  no (hold_signal)\n",
+            " ❌ USDJPY HOLD →  no (hold_signal)\n",
+            " ❌ EURUSD HOLD →  no (hold_signal)\n",
+            " ❌ GBPUSD HOLD →  no (hold_signal)\n",
+            " ❌ USDCAD HOLD →  no (hold_signal)\n",
+            " ❌ AUDUSD HOLD →  no (hold_signal)\n",
+            " ❌ USDJPY HOLD →  no (hold_signal)\n",
+            " ❌ EURUSD HOLD →  no (hold_signal)\n",
+            " ❌ GBPUSD HOLD →  no (hold_signal)\n",
+            " ❌ USDCAD HOLD →  no (hold_signal)\n",
+            " ❌ AUDUSD HOLD →  no (hold_signal)\n",
+            " ❌ USDJPY HOLD →  no (hold_signal)\n",
+            " ❌ EURUSD HOLD →  no (hold_signal)\n",
+            " ❌ GBPUSD HOLD →  no (hold_signal)\n",
+            " ❌ USDCAD HOLD →  no (hold_signal)\n",
+            " ❌ AUDUSD HOLD →  no (hold_signal)\n",
+            " ❌ USDJPY HOLD →  no (hold_signal)\n",
+            " ❌ EURUSD HOLD →  no (hold_signal)\n",
+            " ❌ GBPUSD HOLD →  no (hold_signal)\n",
+            " ❌ USDCAD HOLD →  no (hold_signal)\n",
+            " ❌ AUDUSD HOLD →  no (hold_signal)\n",
+            " ❌ USDJPY HOLD →  no (hold_signal)\n",
+            " ❌ EURUSD HOLD →  no (hold_signal)\n",
+            " ❌ GBPUSD HOLD →  no (hold_signal)\n",
+            " ❌ USDCAD HOLD →  no (hold_signal)\n",
+            " ❌ AUDUSD HOLD →  no (hold_signal)\n",
+            " ❌ USDJPY HOLD →  no (hold_signal)\n",
+            " ❌ EURUSD HOLD →  no (hold_signal)\n",
+            " ❌ GBPUSD HOLD →  no (hold_signal)\n",
+            " ❌ USDCAD HOLD →  no (hold_signal)\n",
+            " ❌ AUDUSD HOLD →  no (hold_signal)\n",
+            " ❌ USDJPY HOLD →  no (hold_signal)\n",
+            " ❌ EURUSD HOLD →  no (hold_signal)\n",
+            " ❌ GBPUSD HOLD →  no (hold_signal)\n",
+            " ❌ USDCAD HOLD →  no (hold_signal)\n",
+            " ❌ AUDUSD HOLD →  no (hold_signal)\n",
+            " ❌ USDJPY HOLD →  no (hold_signal)\n",
+            " ❌ EURUSD HOLD →  no (hold_signal)\n",
+            " ❌ GBPUSD HOLD →  no (hold_signal)\n",
+            " ❌ USDCAD HOLD →  no (hold_signal)\n",
+            " ❌ AUDUSD HOLD →  no (hold_signal)\n",
+            " ❌ USDJPY HOLD →  no (hold_signal)\n",
+            " ❌ EURUSD HOLD →  no (hold_signal)\n",
+            " ❌ GBPUSD HOLD →  no (hold_signal)\n",
+            " ❌ USDCAD HOLD →  no (hold_signal)\n",
+            " ❌ AUDUSD HOLD →  no (hold_signal)\n",
+            " ❌ USDJPY HOLD →  no (hold_signal)\n",
+            " ❌ EURUSD HOLD →  no (hold_signal)\n",
+            " ❌ GBPUSD HOLD →  no (hold_signal)\n",
+            " ❌ USDCAD HOLD →  no (hold_signal)\n",
+            " ❌ AUDUSD HOLD →  no (hold_signal)\n",
+            " ❌ USDJPY HOLD →  no (hold_signal)\n",
+            " ❌ USDCAD HOLD →  no (hold_signal)\n",
+            " ❌ AUDUSD HOLD →  no (hold_signal)\n",
+            " ❌ USDJPY HOLD →  no (hold_signal)\n",
+            " ❌ EURUSD SELL →  no (signal_stale)\n",
+            " ❌ GBPUSD SELL →  no (signal_stale)\n",
+            " ❌ USDCAD HOLD →  no (hold_signal)\n",
+            " ❌ AUDUSD HOLD →  no (hold_signal)\n",
+            " ❌ USDJPY HOLD →  no (hold_signal)\n",
+            " ❌ EURUSD SELL →  no (signal_stale)\n",
+            " ❌ GBPUSD SELL →  no (signal_stale)\n",
+            " ❌ USDCAD SELL →  no (signal_stale)\n",
+            " ❌ AUDUSD HOLD →  no (hold_signal)\n",
+            " ❌ USDJPY SELL →  no (pair_excluded)\n",
+            " ❌ EURUSD SELL →  no (signal_stale)\n",
+            " ❌ GBPUSD SELL →  no (signal_stale)\n",
+            " ❌ USDCAD HOLD →  no (hold_signal)\n",
+            " ❌ AUDUSD BUY →  no (signal_stale)\n",
+            " ❌ USDJPY SELL →  no (pair_excluded)\n",
+            " ❌ USDJPY SELL →  no (pair_excluded)\n",
+            " ❌ EURUSD SELL →  no (max_open_reached)\n",
+            " ❌ GBPUSD SELL →  no (max_open_reached)\n",
+            " ❌ USDCAD SELL →  no (max_open_reached)\n",
+            " ❌ AUDUSD SELL →  no (max_open_reached)\n",
+            " ❌ USDJPY SELL →  no (pair_excluded)\n",
+            " ❌ EURUSD SELL →  no (max_open_reached)\n",
+            " ❌ GBPUSD SELL →  no (max_open_reached)\n",
+            " ❌ USDCAD HOLD →  no (hold_signal)\n",
+            " ❌ AUDUSD SELL →  no (max_open_reached)\n",
+            " ❌ USDJPY SELL →  no (pair_excluded)\n",
             "\n",
-            "Contents:\n",
-            "   signal_id                       created_utc                candle_time    pair signal  confidence  prob_buy  prob_hold  prob_sell         llm_note approved approval_reason  order_id  fill_price   status\n",
-            "0   d3957d45  2026-11-21T15:36:38.794621+00:00  2026-11-20T23:00:00+00:00  EURUSD   HOLD       0.588     0.206      0.588      0.206  model says HOLD       no     hold_signal       NaN         NaN  pending\n",
-            "1   8695a9c0  2026-11-21T15:36:38.794621+00:00  2026-11-20T23:00:00+00:00  GBPUSD   HOLD       0.499     0.270      0.499      0.232  model says HOLD       no     hold_signal       NaN         NaN  pending\n",
-            "2   f8b2d9dd  2026-11-21T15:36:38.794621+00:00  2026-11-20T23:00:00+00:00  USDCAD   HOLD       0.651     0.172      0.651      0.178  model says HOLD       no     hold_signal       NaN         NaN  pending\n",
-            "3   278d7985  2026-11-21T15:36:38.794621+00:00  2026-11-20T23:00:00+00:00  AUDUSD   HOLD       0.578     0.199      0.578      0.223  model says HOLD       no     hold_signal       NaN         NaN  pending\n",
-            "4   7f4a05f8  2026-11-21T15:36:38.794621+00:00  2026-11-20T23:00:00+00:00  USDJPY   HOLD       0.667     0.161      0.667      0.172  model says HOLD       no     hold_signal       NaN         NaN  pending\n",
-            "5   baa4bf17  2026-11-21T16:59:27.227922+00:00  2026-11-20T23:00:00+00:00  EURUSD   HOLD       0.574     0.216      0.574      0.210  model says HOLD       no     hold_signal       NaN         NaN  pending\n",
-            "6   6e645825  2026-11-21T16:59:27.227922+00:00  2026-11-20T23:00:00+00:00  GBPUSD   HOLD       0.487     0.271      0.487      0.241  model says HOLD       no     hold_signal       NaN         NaN  pending\n",
-            "7   3794ee7b  2026-11-21T16:59:27.227922+00:00  2026-11-20T23:00:00+00:00  USDCAD   HOLD       0.646     0.176      0.646      0.178  model says HOLD       no     hold_signal       NaN         NaN  pending\n",
-            "8   3d2f9e62  2026-11-21T16:59:27.227922+00:00  2026-11-20T23:00:00+00:00  AUDUSD   HOLD       0.565     0.210      0.565      0.224  model says HOLD       no     hold_signal       NaN         NaN  pending\n",
-            "9   7e1592eb  2026-11-21T16:59:27.227922+00:00  2026-11-20T23:00:00+00:00  USDJPY   HOLD       0.666     0.166      0.666      0.168  model says HOLD       no     hold_signal       NaN         NaN  pending\n",
-            "10  d64521cc  2026-11-21T17:22:13.266377+00:00  2026-11-20T23:00:00+00:00  EURUSD   HOLD       0.574     0.216      0.574      0.210  model says HOLD      NaN             NaN       NaN         NaN  pending\n",
-            "11  2a774d93  2026-11-21T17:22:13.266377+00:00  2026-11-20T23:00:00+00:00  GBPUSD   HOLD       0.487     0.271      0.487      0.241  model says HOLD      NaN             NaN       NaN         NaN  pending\n",
-            "12  c64fa8ab  2026-11-21T17:22:13.266377+00:00  2026-11-20T23:00:00+00:00  USDCAD   HOLD       0.646     0.176      0.646      0.178  model says HOLD      NaN             NaN       NaN         NaN  pending\n",
-            "13  6f77b638  2026-11-21T17:22:13.266377+00:00  2026-11-20T23:00:00+00:00  AUDUSD   HOLD       0.565     0.210      0.565      0.224  model says HOLD      NaN             NaN       NaN         NaN  pending\n",
-            "14  0350949b  2026-11-21T17:22:13.266377+00:00  2026-11-20T23:00:00+00:00  USDJPY   HOLD       0.666     0.166      0.666      0.168  model says HOLD      NaN             NaN       NaN         NaN  pending\n",
-            "15  70b51192  2026-11-21T17:23:50.669666+00:00  2026-11-20T23:00:00+00:00  EURUSD   HOLD       0.574     0.216      0.574      0.210  model says HOLD      NaN             NaN       NaN         NaN  pending\n",
-            "16  60df1be8  2026-11-21T17:23:50.669666+00:00  2026-11-20T23:00:00+00:00  GBPUSD   HOLD       0.487     0.271      0.487      0.241  model says HOLD      NaN             NaN       NaN         NaN  pending\n",
-            "17  07a96260  2026-11-21T17:23:50.669666+00:00  2026-11-20T23:00:00+00:00  USDCAD   HOLD       0.646     0.176      0.646      0.178  model says HOLD      NaN             NaN       NaN         NaN  pending\n",
-            "18  71affe16  2026-11-21T17:23:50.669666+00:00  2026-11-20T23:00:00+00:00  AUDUSD   HOLD       0.565     0.210      0.565      0.224  model says HOLD      NaN             NaN       NaN         NaN  pending\n",
-            "19  6a738cd9  2026-11-21T17:23:50.669666+00:00  2026-11-20T23:00:00+00:00  USDJPY   HOLD       0.666     0.166      0.666      0.168  model says HOLD      NaN             NaN       NaN         NaN  pending\n"
+            " Risk gate complete: 0 approved, 94 rejected\n",
+            "Telegram: failed (status 404)\n"
           ]
         }
-      ]
-    },
-    {
-      "cell_type": "markdown",
-      "source": [
-        "RISK GATE MANAGER\n"
       ],
-      "metadata": {
-        "id": "eoS9ELP2w_E6"
-      }
-    },
-    {
-      "cell_type": "code",
       "source": [
         "#Reads the pending signala , approves or rejetcs based on the risk rules.\n",
         "\n",
@@ -1864,24 +1938,123 @@
         "    pass\n",
         "\n",
         "run_risk_gate()"
-      ],
+      ]
+    },
+    {
+      "cell_type": "code",
+      "execution_count": 56,
       "metadata": {
         "colab": {
           "base_uri": "https://localhost:8080/"
         },
-        "id": "Kbf189Esw6Hg",
-        "outputId": "b83b0ee9-40c8-4539-c626-65df6b241668"
+        "id": "OGdOUVUPgDZ-",
+        "outputId": "05fa682c-522e-48e3-c202-aa91601d3559"
       },
-      "execution_count": null,
       "outputs": [
         {
           "output_type": "stream",
           "name": "stdout",
           "text": [
-            "Open positions: 0/3\n",
-            "Open per pair: {}\n",
+            "      pair signal  confidence  prob_buy  prob_hold  prob_sell                                              llm_note\n",
+            "90  EURUSD   SELL       0.477     0.361      0.162      0.477                                     LLM check skipped\n",
+            "91  GBPUSD   SELL       0.476     0.362      0.163      0.476                                     LLM check skipped\n",
+            "92  USDCAD   SELL       0.417     0.351      0.232      0.417                                     LLM check skipped\n",
+            "93  AUDUSD   SELL       0.472     0.346      0.182      0.472                                     LLM check skipped\n",
+            "94  USDJPY   SELL       0.448     0.354      0.198      0.448                                     LLM check skipped\n",
+            "95  EURUSD   SELL       0.465     0.369      0.166      0.465                                     LLM check skipped\n",
+            "96  GBPUSD   SELL       0.451     0.363      0.186      0.451                                     LLM check skipped\n",
+            "97  USDCAD   HOLD       0.376     0.368      0.257      0.376  too close to call (0.38 vs 0.37, need a gap of 0.02)\n",
+            "98  AUDUSD   SELL       0.463     0.354      0.183      0.463                                     LLM check skipped\n",
+            "99  USDJPY   SELL       0.448     0.354      0.198      0.448                                     LLM check skipped\n"
+          ]
+        }
+      ],
+      "source": [
+        "import pandas as pd\n",
+        "jdf = pd.read_csv(\"/content/drive/MyDrive/trade_journal.csv\")\n",
+        "recent = jdf.tail(10)\n",
+        "print(recent[[\"pair\", \"signal\", \"confidence\", \"prob_buy\", \"prob_hold\", \"prob_sell\", \"llm_note\"]].to_string())\n"
+      ]
+    },
+    {
+      "cell_type": "code",
+      "execution_count": 57,
+      "metadata": {
+        "colab": {
+          "base_uri": "https://localhost:8080/"
+        },
+        "id": "Egoy8Gp4jUeD",
+        "outputId": "84654c42-0ad0-4747-c6ca-fc9c743aaf8d"
+      },
+      "outputs": [
+        {
+          "output_type": "stream",
+          "name": "stdout",
+          "text": [
+            "      pair signal  confidence approved  status  fill_price     order_id\n",
+            "65  EURUSD   SELL       0.354      yes  filled     1.09820  395252003.0\n",
+            "66  GBPUSD   SELL       0.370      yes  filled     1.31066  395252009.0\n",
+            "85  EURUSD   SELL       0.485      yes  filled     1.09607  401443113.0\n",
+            "86  GBPUSD   SELL       0.487      yes  filled     1.31244  401443132.0\n",
+            "87  USDCAD   SELL       0.388      yes  filled     1.42412  401443139.0\n",
+            "88  AUDUSD   SELL       0.488      yes  filled     0.66741  401443143.0\n"
+          ]
+        }
+      ],
+      "source": [
+        "import pandas as pd\n",
+        "jdf = pd.read_csv(\"/content/drive/MyDrive/trade_journal.csv\")\n",
+        "approved = jdf[(jdf[\"approved\"] == \"yes\") & (jdf[\"status\"].isin([\"pending\", \"filled\"]))]\n",
+        "print(approved[[\"pair\", \"signal\", \"confidence\", \"approved\", \"status\", \"fill_price\", \"order_id\"]].to_string())"
+      ]
+    },
+    {
+      "cell_type": "markdown",
+      "metadata": {
+        "id": "JIwdIA_Z1pr2"
+      },
+      "source": [
+        "AUTOMATIC EXECUTOR OF SIGNAL GENERATOR AND RISK MANAGEMENT ENGINES\n"
+      ]
+    },
+    {
+      "cell_type": "code",
+      "execution_count": 23,
+      "metadata": {
+        "colab": {
+          "base_uri": "https://localhost:8080/"
+        },
+        "id": "YnOcuQAx0-Fj",
+        "outputId": "58c26975-a97f-4593-babb-b3da60b287b1"
+      },
+      "outputs": [
+        {
+          "output_type": "stream",
+          "name": "stdout",
+          "text": [
+            "\n",
+            "============================================================\n",
+            "Auto-Loop Started at 2026-11-27T10:05:23.413845+00:00\n",
+            "Log: /content/drive/MyDrive/autoloop_log.csv\n",
+            "============================================================\n",
+            "\n",
+            "\n",
+            "------------------------------------------------------------\n",
+            "Iteration 1 @ 2026-11-27T10:05:23.418564+00:00\n",
+            "------------------------------------------------------------\n",
+            "Candle meta age: 5 min (fetch at 2026-11-27T10:00:06.759691+00:00)\n",
+            "  EURUSD: SELL (conf=0.48) | LLM check skipped\n",
+            "  GBPUSD: SELL (conf=0.48) | LLM check skipped\n",
+            "  USDCAD: SELL (conf=0.42) | LLM check skipped\n",
+            "  AUDUSD: SELL (conf=0.47) | LLM check skipped\n",
+            "  USDJPY: SELL (conf=0.45) | LLM check skipped\n",
+            "Telegram: failed (status 404)\n",
+            "\n",
+            "✅ Signal generation complete. Journal: /content/drive/MyDrive/trade_journal.csv\n",
+            "Open positions: 4/3\n",
+            "Open per pair: {'EURUSD': 1, 'GBPUSD': 1, 'USDCAD': 1, 'AUDUSD': 1}\n",
             "Losses today: 0/3\n",
-            "Pending signals: 20\n",
+            "Pending signals: 89\n",
             "\n",
             " ❌ EURUSD HOLD →  no (hold_signal)\n",
             " ❌ GBPUSD HOLD →  no (hold_signal)\n",
@@ -1903,12 +2076,463 @@
             " ❌ USDCAD HOLD →  no (hold_signal)\n",
             " ❌ AUDUSD HOLD →  no (hold_signal)\n",
             " ❌ USDJPY HOLD →  no (hold_signal)\n",
+            " ❌ EURUSD HOLD →  no (hold_signal)\n",
+            " ❌ GBPUSD HOLD →  no (hold_signal)\n",
+            " ❌ USDCAD HOLD →  no (hold_signal)\n",
+            " ❌ AUDUSD HOLD →  no (hold_signal)\n",
+            " ❌ USDJPY HOLD →  no (hold_signal)\n",
+            " ❌ EURUSD HOLD →  no (hold_signal)\n",
+            " ❌ GBPUSD HOLD →  no (hold_signal)\n",
+            " ❌ USDCAD HOLD →  no (hold_signal)\n",
+            " ❌ AUDUSD HOLD →  no (hold_signal)\n",
+            " ❌ USDJPY HOLD →  no (hold_signal)\n",
+            " ❌ EURUSD HOLD →  no (hold_signal)\n",
+            " ❌ GBPUSD HOLD →  no (hold_signal)\n",
+            " ❌ USDCAD HOLD →  no (hold_signal)\n",
+            " ❌ AUDUSD HOLD →  no (hold_signal)\n",
+            " ❌ USDJPY HOLD →  no (hold_signal)\n",
+            " ❌ EURUSD HOLD →  no (hold_signal)\n",
+            " ❌ GBPUSD HOLD →  no (hold_signal)\n",
+            " ❌ USDCAD HOLD →  no (hold_signal)\n",
+            " ❌ AUDUSD HOLD →  no (hold_signal)\n",
+            " ❌ USDJPY HOLD →  no (hold_signal)\n",
+            " ❌ EURUSD HOLD →  no (hold_signal)\n",
+            " ❌ GBPUSD HOLD →  no (hold_signal)\n",
+            " ❌ USDCAD HOLD →  no (hold_signal)\n",
+            " ❌ AUDUSD HOLD →  no (hold_signal)\n",
+            " ❌ USDJPY HOLD →  no (hold_signal)\n",
+            " ❌ EURUSD HOLD →  no (hold_signal)\n",
+            " ❌ GBPUSD HOLD →  no (hold_signal)\n",
+            " ❌ USDCAD HOLD →  no (hold_signal)\n",
+            " ❌ AUDUSD HOLD →  no (hold_signal)\n",
+            " ❌ USDJPY HOLD →  no (hold_signal)\n",
+            " ❌ EURUSD HOLD →  no (hold_signal)\n",
+            " ❌ GBPUSD HOLD →  no (hold_signal)\n",
+            " ❌ USDCAD HOLD →  no (hold_signal)\n",
+            " ❌ AUDUSD HOLD →  no (hold_signal)\n",
+            " ❌ USDJPY HOLD →  no (hold_signal)\n",
+            " ❌ EURUSD HOLD →  no (hold_signal)\n",
+            " ❌ GBPUSD HOLD →  no (hold_signal)\n",
+            " ❌ USDCAD HOLD →  no (hold_signal)\n",
+            " ❌ AUDUSD HOLD →  no (hold_signal)\n",
+            " ❌ USDJPY HOLD →  no (hold_signal)\n",
+            " ❌ EURUSD HOLD →  no (hold_signal)\n",
+            " ❌ GBPUSD HOLD →  no (hold_signal)\n",
+            " ❌ USDCAD HOLD →  no (hold_signal)\n",
+            " ❌ AUDUSD HOLD →  no (hold_signal)\n",
+            " ❌ USDJPY HOLD →  no (hold_signal)\n",
+            " ❌ USDCAD HOLD →  no (hold_signal)\n",
+            " ❌ AUDUSD HOLD →  no (hold_signal)\n",
+            " ❌ USDJPY HOLD →  no (hold_signal)\n",
+            " ❌ EURUSD SELL →  no (signal_stale)\n",
+            " ❌ GBPUSD SELL →  no (signal_stale)\n",
+            " ❌ USDCAD HOLD →  no (hold_signal)\n",
+            " ❌ AUDUSD HOLD →  no (hold_signal)\n",
+            " ❌ USDJPY HOLD →  no (hold_signal)\n",
+            " ❌ EURUSD SELL →  no (signal_stale)\n",
+            " ❌ GBPUSD SELL →  no (signal_stale)\n",
+            " ❌ USDCAD SELL →  no (signal_stale)\n",
+            " ❌ AUDUSD HOLD →  no (hold_signal)\n",
+            " ❌ USDJPY SELL →  no (pair_excluded)\n",
+            " ❌ EURUSD SELL →  no (signal_stale)\n",
+            " ❌ GBPUSD SELL →  no (signal_stale)\n",
+            " ❌ USDCAD HOLD →  no (hold_signal)\n",
+            " ❌ AUDUSD BUY →  no (signal_stale)\n",
+            " ❌ USDJPY SELL →  no (pair_excluded)\n",
+            " ❌ USDJPY SELL →  no (pair_excluded)\n",
+            " ❌ EURUSD SELL →  no (max_open_reached)\n",
+            " ❌ GBPUSD SELL →  no (max_open_reached)\n",
+            " ❌ USDCAD SELL →  no (max_open_reached)\n",
+            " ❌ AUDUSD SELL →  no (max_open_reached)\n",
+            " ❌ USDJPY SELL →  no (pair_excluded)\n",
             "\n",
-            " Risk gate complete: 0 approved, 20 rejected\n",
-            "Telegram: sent\n"
+            " Risk gate complete: 0 approved, 89 rejected\n",
+            "Telegram: failed (status 404)\n",
+            " Sleeping 3284s until 2026-11-27T11:00:10+00:00\n",
+            "Max_iterations Reached ie 1.Exiting...\n"
+          ]
+        }
+      ],
+      "source": [
+        "#Automatic execution of signal and risk gates\n",
+        "#Monitors:Colab connection, file freshness and errors\n",
+        "import time\n",
+        "import json\n",
+        "import os\n",
+        "from datetime import datetime, timezone, timedelta\n",
+        "import pandas as pd\n",
+        "\n",
+        "autoloop_log = \"/content/drive/MyDrive/autoloop_log.csv\"\n",
+        "autoloop_state = \"/content/drive/MyDrive/autoloop_state.json\"\n",
+        "\n",
+        "def log_autoloop(event_type, message=\"\"):\n",
+        "  \"\"\"Appends to autoloop log for post-hoc analysis.\"\"\"\n",
+        "  try:\n",
+        "    row = {\n",
+        "        \"timestamp_utc\": datetime.now(timezone.utc).isoformat(),\n",
+        "        \"event_type\": event_type,\n",
+        "        \"message\" : str(message) [:500],\n",
+        "    }\n",
+        "    df = pd.DataFrame([row])\n",
+        "    header = not os.path.exists(autoloop_log)\n",
+        "    df.to_csv(autoloop_log, mode=\"a\", header=header, index=False)\n",
+        "  except Exception:\n",
+        "    pass\n",
+        "\n",
+        "def save_state(state):\n",
+        "  \"\"\" The function saves the loop state ie(last run, next run, iteration count).\"\"\"\n",
+        "  try:\n",
+        "    with open(autoloop_state, \"w\") as f:\n",
+        "      json.dump(state, f, indent=2)\n",
+        "  except Exception as e:\n",
+        "    print(f\"Failed to save state: {e}\")\n",
+        "\n",
+        "def check_colab_alive():\n",
+        "  #Checking if the colab is still alive or dead\n",
+        "  try:\n",
+        "    test = pd.DataFrame({\"x\": [1, 2, 3]})\n",
+        "    return len(test) == 3\n",
+        "  except Exception:\n",
+        "    return False\n",
+        "\n",
+        "def run_autoloop(max_iterations=None):\n",
+        "  #The loop has no any limitations meaning it will be running forever\n",
+        "  print (f\"\\n{'=' *60}\")\n",
+        "  print(f\"Auto-Loop Started at {datetime.now(timezone.utc).isoformat()}\")\n",
+        "  print(f\"Log: {autoloop_log}\")\n",
+        "  print (f\"{'='*60}\\n\")\n",
+        "\n",
+        "  log_autoloop(\"START\", \"Auto-loop started\")\n",
+        "  iteration = 0\n",
+        "  consecutive_errors = 0\n",
+        "  max_consecutive_errors = 5\n",
+        "\n",
+        "  try:\n",
+        "    while True:\n",
+        "      iteration += 1\n",
+        "      loop_start = datetime.now(timezone.utc)\n",
+        "      if max_iterations and iteration > max_iterations:\n",
+        "        print (f\"Max_iterations Reached ie {max_iterations}.Exiting...\")\n",
+        "        break\n",
+        "      print (f\"\\n{'-'*60}\")\n",
+        "      print(f\"Iteration {iteration} @ {loop_start.isoformat()}\")\n",
+        "      print(f\"{'-'*60}\")\n",
+        "\n",
+        "      #Checking the colab conditions\n",
+        "      if not check_colab_alive():\n",
+        "        log_autoloop(\"Error\", \"colab environment unresponsive\")\n",
+        "        print (\" Colab unresponsive......\")\n",
+        "        consecutive_errors += 1\n",
+        "        if consecutive_errors >= max_consecutive_errors:\n",
+        "          log_autoloop(\"FATAL\", f\"{consecutive_errors} consecutive errors.Exiting\")\n",
+        "          print(f\"{consecutive_errors} consecutive errors...\")\n",
+        "          break\n",
+        "        time.sleep(60)\n",
+        "        continue\n",
+        "\n",
+        "      #Running the signal generator engine\n",
+        "      try:\n",
+        "        log_autoloop(\"Signal generator starting\")\n",
+        "        run_signal_generator()\n",
+        "        log_autoloop(\"Signal generator engine executed\")\n",
+        "      except Exception as e:\n",
+        "        log_autoloop(\"Error from engine\", f\"{type(e).__name__}: {e}\")\n",
+        "        print (f\"Error: {type(e).__name__}: {e}\")\n",
+        "        consecutive_errors += 1\n",
+        "\n",
+        "      #Running the risk engine\n",
+        "      try:\n",
+        "        log_autoloop(\"Risk gate engine starting\")\n",
+        "        run_risk_gate()\n",
+        "        log_autoloop(\"Risk gate engine executed\")\n",
+        "      except Exception as e:\n",
+        "        log_autoloop(\"Error from engine\", f\"{type(e).__name__}: {e}\")\n",
+        "        print (f\"Error: {type(e).__name__}: {e}\")\n",
+        "        consecutive_errors += 1\n",
+        "\n",
+        "      #Resetting the error counter on success\n",
+        "      if consecutive_errors == 0:\n",
+        "        pass\n",
+        "      elif consecutive_errors >= max_consecutive_errors:\n",
+        "        log_autoloop(\"FATAL\", f\"{consecutive_errors} consecutive errors...\")\n",
+        "        print(f\"\\n {consecutive_errors} consecutive errors....\")\n",
+        "        break\n",
+        "\n",
+        "      #Saving the state\n",
+        "      now = datetime.now(timezone.utc)\n",
+        "      next_hour = now.replace(minute=0, second=10, microsecond=0)\n",
+        "      if next_hour <= now:\n",
+        "        next_hour += timedelta(hours=1)\n",
+        "      wait_seconds = (next_hour - now).total_seconds()\n",
+        "      state = {\n",
+        "          \"iteration\": iteration,\n",
+        "          \"last_run_utc\" : loop_start.isoformat(),\n",
+        "          \"next_run_utc\": next_hour.isoformat(),\n",
+        "          \"consecutive_errors\": consecutive_errors,\n",
+        "          \"last_duration_sec\": (now - loop_start).total_seconds(),\n",
+        "          \"wait_seconds\": wait_seconds,\n",
+        "          \"status\": \"sleeping\",\n",
+        "      }\n",
+        "      save_state(state)\n",
+        "      print  (f\" Sleeping {wait_seconds:.0f}s until {next_hour.isoformat()}\")\n",
+        "\n",
+        "      slept = 0\n",
+        "      while slept < wait_seconds:\n",
+        "        chunk = min(60, wait_seconds - slept)\n",
+        "        time.sleep(chunk)\n",
+        "        slept += chunk\n",
+        "\n",
+        "  except KeyboardInterrupt:\n",
+        "    log_autoloop(\"Stop\", \"stopped by user.....\")\n",
+        "    print (f\"\\n\\n Auto loop stopped after {iteration} iterations\")\n",
+        "  except Exception as e:\n",
+        "    log_autoloop(\"FATAL\", f\"Unhandled exception: {type(e).__name__}:{e}\")\n",
+        "    print (f\"\\n\\n FATAL: {type(e).__name__}: {e}\")\n",
+        "    raise\n",
+        "  finally:\n",
+        "    save_state({\n",
+        "        \"iteration\": iteration,\n",
+        "        \"status\": \"stopped\",\n",
+        "        \"stopped_utc\": datetime.now(timezone.utc).isoformat(),\n",
+        "    })\n",
+        "    log_autoloop(\"END\", f\"loop ended after {iteration} iterations\")\n",
+        "\n",
+        "run_autoloop(max_iterations=1)"
+      ]
+    },
+    {
+      "cell_type": "code",
+      "execution_count": null,
+      "metadata": {
+        "colab": {
+          "base_uri": "https://localhost:8080/"
+        },
+        "id": "YHOsyjT9ajyO",
+        "outputId": "bf8c6164-7e4e-4cd9-f42b-5f9e80c04c9f"
+      },
+      "outputs": [
+        {
+          "name": "stdout",
+          "output_type": "stream",
+          "text": [
+            "      pair signal  confidence  prob_buy  prob_hold  prob_sell\n",
+            "55  EURUSD   HOLD       0.413     0.293      0.413      0.294\n",
+            "56  GBPUSD   HOLD       0.381     0.290      0.381      0.329\n",
+            "57  USDCAD   HOLD       0.516     0.265      0.516      0.219\n",
+            "58  AUDUSD   HOLD       0.534     0.251      0.534      0.215\n",
+            "59  USDJPY   HOLD       0.558     0.231      0.558      0.211\n",
+            "60  EURUSD   HOLD       0.354     0.316      0.331      0.354\n",
+            "61  GBPUSD   HOLD       0.370     0.328      0.302      0.370\n",
+            "62  USDCAD   HOLD       0.528     0.248      0.528      0.224\n",
+            "63  AUDUSD   HOLD       0.487     0.282      0.487      0.231\n",
+            "64  USDJPY   HOLD       0.411     0.257      0.411      0.332\n"
+          ]
+        }
+      ],
+      "source": [
+        "import pandas as pd\n",
+        "jdf = pd.read_csv(\"/content/drive/MyDrive/trade_journal.csv\")\n",
+        "recent = jdf.tail(10)\n",
+        "print(recent[[\"pair\", \"signal\", \"confidence\", \"prob_buy\", \"prob_hold\", \"prob_sell\"]].to_string())"
+      ]
+    },
+    {
+      "cell_type": "code",
+      "execution_count": null,
+      "metadata": {
+        "colab": {
+          "base_uri": "https://localhost:8080/"
+        },
+        "id": "ox7Fcagmb8VC",
+        "outputId": "0828994e-5d8d-46f1-d4ba-1458e773fbca"
+      },
+      "outputs": [
+        {
+          "name": "stdout",
+          "output_type": "stream",
+          "text": [
+            "prob_hold distribution:\n",
+            "count    65.000000\n",
+            "mean      0.550031\n",
+            "std       0.090822\n",
+            "min       0.302000\n",
+            "25%       0.487000\n",
+            "50%       0.565000\n",
+            "75%       0.646000\n",
+            "max       0.667000\n",
+            "Name: prob_hold, dtype: float64\n",
+            "\n",
+            "Rows with prob_hold < 0.40: 5\n",
+            "Rows with prob_hold < 0.35: 2\n",
+            "Rows with prob_buy > prob_hold: 1\n",
+            "Rows with prob_sell > prob_hold: 2\n"
+          ]
+        }
+      ],
+      "source": [
+        "jdf = pd.read_csv(\"/content/drive/MyDrive/trade_journal.csv\")\n",
+        "print(\"prob_hold distribution:\")\n",
+        "print(jdf[\"prob_hold\"].describe())\n",
+        "print(f\"\\nRows with prob_hold < 0.40: {(jdf['prob_hold'] < 0.40).sum()}\")\n",
+        "print(f\"Rows with prob_hold < 0.35: {(jdf['prob_hold'] < 0.35).sum()}\")\n",
+        "print(f\"Rows with prob_buy > prob_hold: {(jdf['prob_buy'] > jdf['prob_hold']).sum()}\")\n",
+        "print(f\"Rows with prob_sell > prob_hold: {(jdf['prob_sell'] > jdf['prob_hold']).sum()}\")"
+      ]
+    },
+    {
+      "cell_type": "code",
+      "execution_count": null,
+      "metadata": {
+        "colab": {
+          "base_uri": "https://localhost:8080/",
+          "height": 17
+        },
+        "id": "jhmwmjR3Xkbq",
+        "outputId": "6d6fc0e1-73cd-4d4e-81e9-80b2d7ac433f"
+      },
+      "outputs": [
+        {
+          "data": {
+            "application/javascript": [
+              "\n",
+              "    async function download(id, filename, size) {\n",
+              "      if (!google.colab.kernel.accessAllowed) {\n",
+              "        return;\n",
+              "      }\n",
+              "      const div = document.createElement('div');\n",
+              "      const label = document.createElement('label');\n",
+              "      label.textContent = `Downloading \"${filename}\": `;\n",
+              "      div.appendChild(label);\n",
+              "      const progress = document.createElement('progress');\n",
+              "      progress.max = size;\n",
+              "      div.appendChild(progress);\n",
+              "      document.body.appendChild(div);\n",
+              "\n",
+              "      const buffers = [];\n",
+              "      let downloaded = 0;\n",
+              "\n",
+              "      const channel = await google.colab.kernel.comms.open(id);\n",
+              "      // Send a message to notify the kernel that we're ready.\n",
+              "      channel.send({})\n",
+              "\n",
+              "      for await (const message of channel.messages) {\n",
+              "        // Send a message to notify the kernel that we're ready.\n",
+              "        channel.send({})\n",
+              "        if (message.buffers) {\n",
+              "          for (const buffer of message.buffers) {\n",
+              "            buffers.push(buffer);\n",
+              "            downloaded += buffer.byteLength;\n",
+              "            progress.value = downloaded;\n",
+              "          }\n",
+              "        }\n",
+              "      }\n",
+              "      const blob = new Blob(buffers, {type: 'application/binary'});\n",
+              "      const a = document.createElement('a');\n",
+              "      a.href = window.URL.createObjectURL(blob);\n",
+              "      a.download = filename;\n",
+              "      div.appendChild(a);\n",
+              "      a.click();\n",
+              "      div.remove();\n",
+              "    }\n",
+              "  "
+            ],
+            "text/plain": [
+              "<IPython.core.display.Javascript object>"
+            ]
+          },
+          "metadata": {},
+          "output_type": "display_data"
+        },
+        {
+          "data": {
+            "application/javascript": [
+              "download(\"download_046b9e56-cd6a-4fa3-9d97-68f90ffa7a15\", \"trading_bot.ipynb\", 88058)"
+            ],
+            "text/plain": [
+              "<IPython.core.display.Javascript object>"
+            ]
+          },
+          "metadata": {},
+          "output_type": "display_data"
+        }
+      ],
+      "source": [
+        "# In Colab, save the notebook:\n",
+        "from google.colab import files\n",
+        "files.download(\"/content/drive/MyDrive/Colab Notebooks/trading_bot.ipynb\")"
+      ]
+    },
+    {
+      "cell_type": "code",
+      "source": [
+        "import pandas as pd\n",
+        "jdf = pd.read_csv(\"/content/drive/MyDrive/trade_journal.csv\")\n",
+        "jdf[\"created_utc\"] = pd.to_datetime(jdf[\"created_utc\"], utc=True)\n",
+        "\n",
+        "print(f\"Total rows: {len(jdf)}\")\n",
+        "print(f\"\\nBy status: {jdf['status'].value_counts().to_dict()}\")\n",
+        "print(f\"By approved: {jdf['approved'].value_counts().to_dict()}\")\n",
+        "print(f\"By signal: {jdf['signal'].value_counts().to_dict()}\")\n",
+        "\n",
+        "# Show filled trades\n",
+        "filled = jdf[jdf[\"status\"] == \"filled\"]\n",
+        "if len(filled) > 0:\n",
+        "    print(f\"\\n✅ FILLED TRADES ({len(filled)}):\")\n",
+        "    print(filled[[\"created_utc\", \"pair\", \"signal\", \"fill_price\", \"order_id\"]].to_string())\n",
+        "else:\n",
+        "    print(\"\\n⚠️ No filled trades yet\")\n",
+        "\n",
+        "# Show approved but pending\n",
+        "approved_pending = jdf[(jdf[\"approved\"] == \"yes\") & (jdf[\"status\"] == \"pending\")]\n",
+        "if len(approved_pending) > 0:\n",
+        "    print(f\"\\n⏳ APPROVED, AWAITING FILL ({len(approved_pending)}):\")\n",
+        "    print(approved_pending[[\"created_utc\", \"pair\", \"signal\"]].to_string())"
+      ],
+      "metadata": {
+        "colab": {
+          "base_uri": "https://localhost:8080/"
+        },
+        "id": "brA0eVQOV_gR",
+        "outputId": "7a145468-7bca-402e-a350-cc3df5a80c35"
+      },
+      "execution_count": 58,
+      "outputs": [
+        {
+          "output_type": "stream",
+          "name": "stdout",
+          "text": [
+            "Total rows: 100\n",
+            "\n",
+            "By status: {'pending': 94, 'filled': 6}\n",
+            "By approved: {'no': 94, 'yes': 6}\n",
+            "By signal: {'HOLD': 74, 'SELL': 25, 'BUY': 1}\n",
+            "\n",
+            "✅ FILLED TRADES (6):\n",
+            "                        created_utc    pair signal  fill_price     order_id\n",
+            "65 2026-11-23 03:53:34.728036+00:00  EURUSD   SELL     1.09820  395252003.0\n",
+            "66 2026-11-23 03:53:34.728036+00:00  GBPUSD   SELL     1.31066  395252009.0\n",
+            "85 2026-11-27 09:44:01.877093+00:00  EURUSD   SELL     1.09607  401443113.0\n",
+            "86 2026-11-27 09:44:01.877093+00:00  GBPUSD   SELL     1.31244  401443132.0\n",
+            "87 2026-11-27 09:44:01.877093+00:00  USDCAD   SELL     1.42412  401443139.0\n",
+            "88 2026-11-27 09:44:01.877093+00:00  AUDUSD   SELL     0.66741  401443143.0\n"
           ]
         }
       ]
     }
-  ]
+  ],
+  "metadata": {
+    "colab": {
+      "provenance": [],
+      "include_colab_link": true
+    },
+    "kernelspec": {
+      "display_name": "Python 3",
+      "name": "python3"
+    },
+    "language_info": {
+      "name": "python"
+    }
+  },
+  "nbformat": 4,
+  "nbformat_minor": 0
 }
